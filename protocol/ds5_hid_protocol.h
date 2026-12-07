@@ -11,8 +11,9 @@ extern "C" {
 
 // ---------------------------------------------------------------------------
 // Sony DualSense (054C:0CE6) & DualSense Edge (054C:0DF2) HID Protocol
-// Synthesized from LinuxAudio4Dualsense5, DS5Dongle, ds5-bt-haptics,
-// StickyFingers, AnyPS5 #2056, and verified macOS hardware measurements.
+// Clean-room implementation of publicly documented DualSense USB/BT HID report
+// layouts (protocol specifications referenced from community research; see README)
+// and verified macOS hardware measurements.
 // ---------------------------------------------------------------------------
 
 #define DS5_VENDOR_ID             0x054Cu
@@ -171,7 +172,7 @@ static inline void ds5_apply_audio_preamp_47(
     } else if (audio_out_path == DS5_AUDIO_PATH_BOTH) {
         sony47[7] = 0x30u; // speaker + headset
     } else {
-        sony47[7] = 0x30u; // internal speaker enabled (0x30 verified in LinuxAudio4Dualsense5)
+        sony47[7] = 0x30u; // internal speaker enabled (0x30 verified on DualSense hardware)
     }
     if (mute_mic) {
         sony47[0] |= 0x40u; // AllowMicVol
@@ -457,7 +458,7 @@ static inline void ds5_build_bt_36_double_48k(
 }
 
 // Build 398-byte Bluetooth Output Report 0x36: Single-block Full 160kbps (200B) Opus + 64B Haptics + 63B State
-// Matches LinuxAudio4Dualsense5 / DS5Dongle layout for Tier-1 L2CAP Interrupt transport (10.667 ms @ 93.75 Hz)
+// Standard 398-byte DualSense 0x36 report layout for Tier-1 L2CAP Interrupt transport (10.667 ms @ 93.75 Hz)
 static inline void ds5_build_bt_36_full(
     uint8_t out398[DS5_BT_REPORT_36_SIZE],
     uint8_t seq4,

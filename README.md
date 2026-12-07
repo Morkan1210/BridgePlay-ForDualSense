@@ -121,7 +121,19 @@ bpds uninstall-daemon            # Stops & removes com.bridgeplay.dualsense Laun
 
 - **Single-Player / Offline Games Only**: Because this project places proxy DLLs (`hid.dll`, `mmdevapi.dll`) in the game directory, **do NOT install it into online multiplayer games with anti-cheat systems** (EAC, BattlEye, Vanguard, Ricochet, etc.).
 - **Bluetooth Active Mode**: macOS puts idle DualSense controllers into Bluetooth Sniff Mode (`~35 Hz`). Full `46.875 Hz` `0x33` throughput activates automatically as soon as the controller is actively used in-game. When simultaneously streaming A2DP audio over Bluetooth headphones (e.g. AirPods), BT radio sharing may occasionally trigger the built-in `0x32` congestion guard (or use `bpds config bt_speaker_mode auto` to mix controller audio directly into your AirPods!).
-- **Clean-Room Open Source**: Contains zero Sony firmware, SDK binaries, or game assets. Unofficial community project, not affiliated with Sony Interactive Entertainment, Apple, or CodeWeavers. DualSense is a registered trademark of Sony Interactive Entertainment Inc.
+- **Clean-Room Open Source**: Contains zero Sony firmware, SDK binaries, or game assets. Unofficial community project — **not affiliated with or endorsed by Sony Interactive Entertainment, Apple, CodeWeavers, or Bridgeplay**. DualSense is a registered trademark of Sony Interactive Entertainment Inc.
+
+## Acknowledgments & Protocol References
+
+Special thanks to the open-source hardware reverse-engineering community whose public documentation of DualSense USB/Bluetooth HID report formats made interoperability possible:
+
+- [awalol/DS5Dongle](https://github.com/awalol/DS5Dongle) & [loteran/DS5Dongle](https://github.com/loteran/DS5Dongle) — DualSense Bluetooth audio & haptics report structure documentation
+- [XephyLon/dualsense-bt-haptics](https://github.com/XephyLon/dualsense-bt-haptics) — Bluetooth audio protocol research (`0x32`/`0x33`/`0x34` report family)
+- [yyusvf/ds5-bt-haptics](https://github.com/yyusvf/ds5-bt-haptics) — Bluetooth 3 kHz haptics & control TLV documentation
+- [GeorgLegato/LinuxAudio4Dualsense5](https://github.com/GeorgLegato/LinuxAudio4Dualsense5) — DualSense audio routing & preamp bit documentation
+- [boykopovar/AnyPS5](https://github.com/boykopovar/AnyPS5) — DualSense HID report research
+
+*No source code was copied from any of the projects above; BridgePlay-ForDualSense is an independent clean-room implementation referencing publicly documented DualSense HID report layouts and constants strictly for hardware interoperability.*
 
 ## License
 

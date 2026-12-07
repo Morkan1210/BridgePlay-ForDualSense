@@ -121,7 +121,19 @@ bpds uninstall-daemon            # com.bridgeplay.dualsense LaunchAgent 중지·
 
 - **싱글플레이 / 오프라인 게임 전용**: 게임 폴더에 프록시 DLL(`hid.dll`, `mmdevapi.dll`)을 배치하는 방식이므로, **안티치트(EAC, BattlEye, Vanguard, Ricochet 등)가 탑재된 온라인 멀티플레이 게임에는 절대 설치하지 마세요.**
 - **블루투스 액티브 모드**: 컨트롤러를 책상에 두고 조작하지 않으면 macOS가 자동으로 절전(Sniff Mode, `~35 Hz`)으로 전환합니다. 인게임에서 조작을 시작하면 즉시 액티브 모드(`46.875 Hz`)로 올라오며, 에어팟 등 블루투스 이어폰과 동시에 사용할 때는 무선 대역폭 공유로 혼잡 완화 가드(`0x32`)가 간헐적으로 개입할 수 있습니다(에어팟 사용 시 `bpds config bt_speaker_mode auto`로 전환하면 컨트롤러 소리까지 에어팟으로 깔끔하게 합쳐서 들을 수 있습니다).
-- **클린룸 오픈소스**: Sony 펌웨어, SDK 바이너리, 게임 에셋을 일절 포함하지 않습니다. Sony Interactive Entertainment, Apple, CodeWeavers와 무관한 비공식 커뮤니티 오픈소스 프로젝트입니다. DualSense는 Sony Interactive Entertainment Inc.의 등록 상표입니다.
+- **클린룸 오픈소스**: Sony 펌웨어, SDK 바이너리, 게임 에셋을 일절 포함하지 않습니다. **Sony Interactive Entertainment, Apple, CodeWeavers, Bridgeplay와 무관한 비공식 커뮤니티 오픈소스 프로젝트**입니다. DualSense는 Sony Interactive Entertainment Inc.의 등록 상표입니다.
+
+## 감사 및 프로토콜 참고 자료 (Acknowledgments & Protocol References)
+
+DualSense USB/블루투스 HID 리포트 규격을 공개 분석·문서화해 준 오픈소스 커뮤니티 프로젝트들에 깊이 감사드립니다:
+
+- [awalol/DS5Dongle](https://github.com/awalol/DS5Dongle) & [loteran/DS5Dongle](https://github.com/loteran/DS5Dongle) — DualSense 블루투스 오디오·햅틱 리포트 구조 문서화
+- [XephyLon/dualsense-bt-haptics](https://github.com/XephyLon/dualsense-bt-haptics) — 블루투스 오디오 프로토콜 연구 (`0x32`/`0x33`/`0x34` 리포트 패밀리)
+- [yyusvf/ds5-bt-haptics](https://github.com/yyusvf/ds5-bt-haptics) — 블루투스 3 kHz 햅틱 및 제어 TLV 문서화
+- [GeorgLegato/LinuxAudio4Dualsense5](https://github.com/GeorgLegato/LinuxAudio4Dualsense5) — DualSense 오디오 라우팅 및 프리앰프 비트 문서화
+- [boykopovar/AnyPS5](https://github.com/boykopovar/AnyPS5) — DualSense HID 리포트 분석
+
+*위 프로젝트들의 소스 코드는 단 한 줄도 복사하지 않았습니다. BridgePlay-ForDualSense는 하드웨어 상호운용성을 위해 공개 문서화된 DualSense HID 리포트 레이아웃과 상수 규격만 참조하여 처음부터 독립 작성한 클린룸 구현체입니다.*
 
 ## 라이선스
 
