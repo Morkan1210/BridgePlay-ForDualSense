@@ -1,0 +1,6 @@
+LIBRARY bpds_core
+EXPORTS
+    bpds_core_ensure_init
+    bpds_core_on_hid_get_attributes
+    bpds_core_on_hid_set_output_report
+    bpds_core_wrap_mmdev_enumerator

@@ -1,0 +1,909 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <setupapi.h>
+
+#include <atomic>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_set>
+
+#include "protocol/bpds_ipc.h"
+#include "protocol/ds5_hid_protocol.h"
+#include "win64/bpds_core_api.h"
+#include "win64/wasapi_virtual_device.hpp"
+
+namespace bpds_win {
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Global IPC & Controller State (Split Lock-Free TX Socket + Dedicated HB Socket)
+// ---------------------------------------------------------------------------
+std::once_flag g_wsa_once;
+std::once_flag g_tx_sock_once;
+std::atomic<SOCKET> g_tx_sock{INVALID_SOCKET};
+sockaddr_in g_peer{};
+
+std::mutex g_hb_mu;
+SOCKET g_hb_sock = INVALID_SOCKET;
+std::atomic<uint16_t> g_seq{1};
+
+std::atomic<bool>     g_daemon_alive{false};
+std::atomic<bool>     g_connected{false};
+std::atomic<uint8_t>  g_transport{BPDS_TRANSPORT_NONE};
+std::atomic<bool>     g_usb_audio_managed{false};
+std::atomic<bool>     g_usb_direct_passthrough{false};
+std::atomic<uint8_t>  g_usb_hid_tuning{0x82u}; // valid=1, preamp=2, trigRed=0
+std::atomic<bool>     g_headset_plugged{false};
+std::atomic<bool>     g_mic_plugged{false};
+std::atomic<bool>     g_log_enabled{false};
+std::atomic<uint32_t> g_log_mask{BPDS_LOG_NONE};
+std::atomic<ULONGLONG> g_last_rx_ms{0};
+std::atomic<int>      g_default_audio_epoch{-1};
+
+std::mutex g_guid_mu;
+GUID g_container_guid = {0xD5B70001u, 0x504Eu, 0x5900u, {0x44u, 0x53u, 0x35u, 0x41u, 0x55u, 0x44u, 0x49u, 0x4Fu}};
+
+char g_exe_name[64]{};
+uint32_t g_pid = 0;
+
+// Tracked Raw HID handles belonging to DualSense / DualSense Edge (for non-libScePad games!)
+std::mutex g_hid_handles_mu;
+std::unordered_set<HANDLE> g_ds5_hid_handles;
+
+bool is_excluded_process() {
+    wchar_t path[MAX_PATH]{};
+    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return true;
+    const wchar_t* s1 = std::wcsrchr(path, L'\\');
+    const wchar_t* s2 = std::wcsrchr(path, L'/');
+    const wchar_t* base = (s1 > s2) ? s1 : s2;
+    const wchar_t* name = base ? (base + 1) : path;
+    static constexpr const wchar_t* kExcl[] = {
+        L"winedevice.exe", L"services.exe", L"explorer.exe", L"plugplay.exe",
+        L"svchost.exe", L"rpcss.exe", L"wineboot.exe", L"rundll32.exe",
+        L"reg.exe", L"regedit.exe", L"cmd.exe", L"conhost.exe",
+        L"start.exe", L"msiexec.exe", L"winemenubuilder.exe",
+        L"steam.exe", L"steamerrorreporter.exe", L"steamwebhelper.exe",
+        L"crs-handler.exe", L"crs-video.exe", L"crashpad_handler.exe",
+    };
+    for (const wchar_t* ex : kExcl) {
+        if (_wcsicmp(name, ex) == 0) return true;
+    }
+    if (_wcsnicmp(name, L"PsPcSdk", 7) == 0) return true;
+    return false;
+}
+
+void init_wsa_once() {
+    std::call_once(g_wsa_once, []() {
+        WSADATA wsa{};
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+        g_peer.sin_family = AF_INET;
+        g_peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        g_peer.sin_port = htons(BPDS_IPC_UDP_PORT);
+    });
+}
+
+SOCKET get_tx_socket() {
+    std::call_once(g_tx_sock_once, []() {
+        init_wsa_once();
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s != INVALID_SOCKET) {
+            int sndbuf = 262144;
+            setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
+            u_long nb = 1;
+            ioctlsocket(s, FIONBIO, &nb); // permanently non-blocking; never toggled!
+            g_tx_sock.store(s, std::memory_order_release);
+        }
+    });
+    return g_tx_sock.load(std::memory_order_acquire);
+}
+
+SOCKET ensure_hb_socket_locked() {
+    init_wsa_once();
+    if (g_hb_sock != INVALID_SOCKET) return g_hb_sock;
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s != INVALID_SOCKET) {
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb); // permanently non-blocking; uses select() timeout!
+        g_hb_sock = s;
+    }
+    return g_hb_sock;
+}
+
+void send_udp(const void* data, int len) {
+    // Completely lock-free non-blocking UDP datagram send (never contends with heartbeat!)
+    SOCKET s = get_tx_socket();
+    if (s == INVALID_SOCKET) return;
+    sendto(s, reinterpret_cast<const char*>(data), len, 0,
+           reinterpret_cast<const sockaddr*>(&g_peer), sizeof(g_peer));
+}
+
+void prune_stale_hid_handles() {
+    std::lock_guard<std::mutex> lk(g_hid_handles_mu);
+    for (auto it = g_ds5_hid_handles.begin(); it != g_ds5_hid_handles.end(); ) {
+        DWORD flags = 0;
+        if (!*it || *it == INVALID_HANDLE_VALUE || !GetHandleInformation(*it, &flags)) {
+            it = g_ds5_hid_handles.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool query_hello_sync() {
+    BpdsMsgHello hi{};
+    hi.hdr.magic = BPDS_IPC_MAGIC;
+    hi.hdr.version = BPDS_IPC_VERSION;
+    hi.hdr.type = BPDS_MSG_HELLO;
+    hi.hdr.payload_size = sizeof(BpdsMsgHello) - sizeof(BpdsHeader);
+    hi.hdr.seq = g_seq.fetch_add(1, std::memory_order_relaxed);
+    hi.pid = g_pid;
+    std::memcpy(hi.exe_name, g_exe_name, sizeof(hi.exe_name));
+
+    BpdsMsgStatus st{};
+    bool got = false;
+    {
+        std::lock_guard<std::mutex> lk(g_hb_mu);
+        SOCKET s = ensure_hb_socket_locked();
+        if (s == INVALID_SOCKET) return false;
+
+        // Drain any stale replies on the dedicated non-blocking heartbeat socket (no ioctlsocket toggle!)
+        char discard[256];
+        while (recvfrom(s, discard, sizeof(discard), 0, nullptr, nullptr) > 0) {}
+
+        sendto(s, reinterpret_cast<const char*>(&hi), sizeof(hi), 0,
+               reinterpret_cast<const sockaddr*>(&g_peer), sizeof(g_peer));
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = 15000; // 15 ms select timeout
+        if (select(0, &rfds, nullptr, nullptr, &tv) > 0 && FD_ISSET(s, &rfds)) {
+            int r = recvfrom(s, reinterpret_cast<char*>(&st), sizeof(st), 0, nullptr, nullptr);
+            if (r >= static_cast<int>(sizeof(BpdsMsgStatus)) &&
+                st.hdr.magic == BPDS_IPC_MAGIC && st.hdr.type == BPDS_MSG_STATUS) {
+                got = true;
+            }
+        }
+    }
+
+    if (got) {
+        g_last_rx_ms.store(GetTickCount64(), std::memory_order_relaxed);
+        g_daemon_alive.store(true, std::memory_order_release);
+
+        bool now_conn = (st.connected != 0);
+        bool prev_conn = g_connected.exchange(now_conn, std::memory_order_acq_rel);
+        uint8_t prev_tr = g_transport.exchange(st.transport, std::memory_order_acq_rel);
+        bool prev_direct = g_usb_direct_passthrough.exchange(st.usb_direct_passthrough != 0, std::memory_order_acq_rel);
+        bool now_direct = (st.usb_direct_passthrough != 0);
+        g_usb_audio_managed.store(st.usb_audio_managed != 0, std::memory_order_release);
+        if (st.usb_hid_tuning & 0x80u) {
+            g_usb_hid_tuning.store(st.usb_hid_tuning, std::memory_order_relaxed);
+        }
+        g_headset_plugged.store(st.headset_plugged != 0, std::memory_order_release);
+        g_mic_plugged.store(st.mic_plugged != 0, std::memory_order_release);
+        g_log_enabled.store(st.log_enabled != 0, std::memory_order_relaxed);
+        g_log_mask.store(st.log_category_mask, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> glk(g_guid_mu);
+            std::memcpy(&g_container_guid, st.container_guid, 16);
+        }
+        if (prev_tr != st.transport) {
+            prune_stale_hid_handles();
+            log_remote(BPDS_LOG_IPC, "Transport changed: %u -> %u (directUsb=%d)",
+                       prev_tr, st.transport, now_direct ? 1 : 0);
+        }
+        bool prev_virt = prev_conn && !prev_direct;
+        bool now_virt  = now_conn && !now_direct;
+        if (prev_virt != now_virt) {
+            notify_hotplug(now_virt);
+        }
+        int cur_audio_ep = static_cast<int>(st.hdr.reserved);
+        int prev_audio_ep = g_default_audio_epoch.exchange(cur_audio_ep, std::memory_order_acq_rel);
+        if (prev_audio_ep >= 0 && prev_audio_ep != cur_audio_ep) {
+            // Run COM notification on a short MTA worker so heartbeat thread never blocks
+            std::thread([]() {
+                HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                notify_default_output_changed();
+                if (SUCCEEDED(co)) CoUninitialize();
+            }).detach();
+        }
+    } else if (GetTickCount64() - g_last_rx_ms.load(std::memory_order_relaxed) > 2500) {
+        g_daemon_alive.store(false, std::memory_order_release);
+        bool prev_virt = g_connected.exchange(false, std::memory_order_acq_rel) &&
+                         !g_usb_direct_passthrough.exchange(false, std::memory_order_acq_rel);
+        if (prev_virt) {
+            notify_hotplug(false);
+        }
+    }
+    return got;
+}
+
+void send_hid_output(const void* data, size_t len, uint8_t source_api) {
+    if (!data || len < DS5_USB_REPORT_SIZE) return;
+    BpdsMsgHidOutput msg{};
+    msg.hdr.magic = BPDS_IPC_MAGIC;
+    msg.hdr.version = BPDS_IPC_VERSION;
+    msg.hdr.type = BPDS_MSG_HID_OUTPUT;
+    msg.hdr.payload_size = sizeof(BpdsMsgHidOutput) - sizeof(BpdsHeader);
+    msg.hdr.seq = g_seq.fetch_add(1, std::memory_order_relaxed);
+    msg.report_id = reinterpret_cast<const uint8_t*>(data)[0];
+    msg.report_len = static_cast<uint8_t>(std::min<size_t>(len, sizeof(msg.data)));
+    msg.source_api = source_api;
+    std::memcpy(msg.data, data, msg.report_len);
+    send_udp(&msg, sizeof(msg));
+}
+
+// ---------------------------------------------------------------------------
+// PE IAT Patcher
+// ---------------------------------------------------------------------------
+bool patch_iat(HMODULE mod, const char* dll_name, const char* func_name, void* hook_fn, void** out_orig) {
+    if (!mod) return false;
+    auto* base = reinterpret_cast<uint8_t*>(mod);
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    const auto& imp = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (imp.VirtualAddress == 0 || imp.Size == 0) return false;
+
+    bool patched = false;
+    auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + imp.VirtualAddress);
+    for (; desc->Name != 0; ++desc) {
+        const char* mname = reinterpret_cast<const char*>(base + desc->Name);
+        if (dll_name && _stricmp(mname, dll_name) != 0) continue;
+        auto* orig_t = reinterpret_cast<IMAGE_THUNK_DATA64*>(
+            base + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
+        auto* iat_t = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + desc->FirstThunk);
+        for (; orig_t->u1.AddressOfData != 0; ++orig_t, ++iat_t) {
+            if (IMAGE_SNAP_BY_ORDINAL64(orig_t->u1.Ordinal)) continue;
+            auto* ibn = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + orig_t->u1.AddressOfData);
+            if (std::strcmp(reinterpret_cast<const char*>(ibn->Name), func_name) != 0) continue;
+            void* cur = reinterpret_cast<void*>(iat_t->u1.Function);
+            if (cur == hook_fn) { patched = true; continue; }
+            if (out_orig && !*out_orig) *out_orig = cur;
+            DWORD oldp = 0;
+            if (VirtualProtect(&iat_t->u1.Function, sizeof(ULONGLONG), PAGE_READWRITE, &oldp)) {
+                iat_t->u1.Function = reinterpret_cast<ULONGLONG>(hook_fn);
+                DWORD dummy = 0;
+                VirtualProtect(&iat_t->u1.Function, sizeof(ULONGLONG), oldp, &dummy);
+                patched = true;
+            }
+        }
+    }
+    return patched;
+}
+
+// ---------------------------------------------------------------------------
+// Sony libScePad.dll + Raw HID WriteFile Hooks
+// ---------------------------------------------------------------------------
+using FnWriteFile = BOOL(WINAPI*)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
+using FnScePadIsSupportedAudioFunction = BOOL(*)(int32_t);
+using FnScePadGetContainerIdInfo = int32_t(*)(int32_t, void*);
+using FnScePadSetAudioOutPath = int32_t(*)(int32_t, uint32_t);
+using FnScePadSetVolumeGain = int32_t(*)(int32_t, const uint8_t*);
+using FnScePadGetJackState = int32_t(*)(int32_t, void*);
+using FnScePadGetControllerBusType = int32_t(*)(int32_t, int32_t*);
+using FnGetProcAddress = FARPROC(WINAPI*)(HMODULE, LPCSTR);
+
+using FnCloseHandle = BOOL(WINAPI*)(HANDLE);
+FnWriteFile g_orig_scepad_writefile = nullptr;
+FnWriteFile g_orig_exe_writefile = nullptr;
+FnCloseHandle g_orig_close_handle = nullptr;
+FnScePadIsSupportedAudioFunction g_orig_is_audio = nullptr;
+FnScePadGetContainerIdInfo g_orig_get_container_id = nullptr;
+FnScePadSetAudioOutPath g_orig_set_audio_out_path = nullptr;
+FnScePadSetVolumeGain g_orig_set_volume_gain = nullptr;
+FnScePadGetJackState g_orig_get_jack_state = nullptr;
+FnScePadGetControllerBusType g_orig_get_bus_type = nullptr;
+FnGetProcAddress g_orig_get_proc_address = nullptr;
+
+bool is_dualsense_output_report(const void* buf, DWORD len) {
+    if (!buf) return false;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(buf);
+    return (len == DS5_BT_REPORT_31_SIZE && p[0] == DS5_BT_REPORT_31_ID) ||
+           (len == DS5_USB_REPORT_SIZE && p[0] == DS5_USB_REPORT_ID);
+}
+
+// Inline 0-hop patch for wired USB 0x02 (48B) reports: ensures speaker/haptics are unmuted,
+// audio routing + preamp + full trigger power are applied, and writes straight to Wine's physical USB HID handle!
+void patch_usb02_inline(uint8_t out48[DS5_USB_REPORT_SIZE], const void* src_buf) {
+    std::memcpy(out48, src_buf, DS5_USB_REPORT_SIZE);
+    uint8_t tuning = g_usb_hid_tuning.load(std::memory_order_relaxed);
+    uint8_t preamp = (tuning & 0x07u);
+    uint8_t trig_red = (tuning >> 4) & 0x07u;
+    uint8_t path = g_headset_plugged.load(std::memory_order_relaxed)
+                       ? DS5_AUDIO_PATH_HEADSET
+                       : DS5_AUDIO_PATH_SPEAKER;
+    ds5_apply_audio_preamp_47(out48 + 1, path, 100u, 0x7Fu, preamp, trig_red,
+                              false /* keep USB mic enabled */, true /* keep voice-coil audio haptics */);
+}
+
+BOOL WINAPI hooked_CloseHandle(HANDLE hObject) {
+    if (hObject && hObject != INVALID_HANDLE_VALUE) {
+        std::lock_guard<std::mutex> lk(g_hid_handles_mu);
+        g_ds5_hid_handles.erase(hObject);
+    }
+    return g_orig_close_handle ? g_orig_close_handle(hObject) : CloseHandle(hObject);
+}
+
+BOOL WINAPI hooked_ScePadWriteFile(
+    HANDLE hFile, LPCVOID lpBuffer, DWORD nBytes, LPDWORD lpWritten, LPOVERLAPPED lpOv)
+{
+    if (g_connected.load(std::memory_order_acquire) && is_dualsense_output_report(lpBuffer, nBytes)) {
+        const auto* bytes = reinterpret_cast<const uint8_t*>(lpBuffer);
+        // Zero-hop wired USB passthrough: patch preamp/trigger-reduction inline and write directly to USB HID!
+        if (g_usb_direct_passthrough.load(std::memory_order_acquire) &&
+            nBytes == DS5_USB_REPORT_SIZE && bytes[0] == DS5_USB_REPORT_ID) {
+            uint8_t patched[DS5_USB_REPORT_SIZE];
+            patch_usb02_inline(patched, lpBuffer);
+            static std::atomic<bool> logged_direct{false};
+            if (!logged_direct.exchange(true, std::memory_order_relaxed)) {
+                log_remote(BPDS_LOG_USB, "Direct 0-hop USB HID 0x02 active (inline preamp=%u)", patched[38]);
+            }
+            return g_orig_scepad_writefile
+                       ? g_orig_scepad_writefile(hFile, patched, nBytes, lpWritten, lpOv)
+                       : WriteFile(hFile, patched, nBytes, lpWritten, lpOv);
+        }
+        send_hid_output(lpBuffer, nBytes, 1 /* libScePad */);
+        if (lpWritten) *lpWritten = nBytes;
+        if (lpOv) {
+            lpOv->Internal = 0;
+            lpOv->InternalHigh = nBytes;
+            if (lpOv->hEvent) SetEvent(lpOv->hEvent);
+        }
+        SetLastError(ERROR_SUCCESS);
+        return TRUE;
+    }
+    return g_orig_scepad_writefile
+               ? g_orig_scepad_writefile(hFile, lpBuffer, nBytes, lpWritten, lpOv)
+               : WriteFile(hFile, lpBuffer, nBytes, lpWritten, lpOv);
+}
+
+BOOL WINAPI hooked_GenericWriteFile(
+    HANDLE hFile, LPCVOID lpBuffer, DWORD nBytes, LPDWORD lpWritten, LPOVERLAPPED lpOv)
+{
+    if (g_connected.load(std::memory_order_acquire) &&
+        is_dualsense_output_report(lpBuffer, nBytes) &&
+        GetFileType(hFile) != FILE_TYPE_DISK) {
+        bool is_ds5_handle = false;
+        {
+            std::lock_guard<std::mutex> lk(g_hid_handles_mu);
+            is_ds5_handle = (g_ds5_hid_handles.find(hFile) != g_ds5_hid_handles.end());
+        }
+        if (is_ds5_handle) {
+            const auto* bytes = reinterpret_cast<const uint8_t*>(lpBuffer);
+            if (g_usb_direct_passthrough.load(std::memory_order_acquire) &&
+                nBytes == DS5_USB_REPORT_SIZE && bytes[0] == DS5_USB_REPORT_ID) {
+                uint8_t patched[DS5_USB_REPORT_SIZE];
+                patch_usb02_inline(patched, lpBuffer);
+                return g_orig_exe_writefile
+                           ? g_orig_exe_writefile(hFile, patched, nBytes, lpWritten, lpOv)
+                           : WriteFile(hFile, patched, nBytes, lpWritten, lpOv);
+            }
+            send_hid_output(lpBuffer, nBytes, 2 /* Raw HID WriteFile */);
+            if (lpWritten) *lpWritten = nBytes;
+            if (lpOv) {
+                lpOv->Internal = 0;
+                lpOv->InternalHigh = nBytes;
+                if (lpOv->hEvent) SetEvent(lpOv->hEvent);
+            }
+            SetLastError(ERROR_SUCCESS);
+            return TRUE;
+        }
+    }
+    return g_orig_exe_writefile
+               ? g_orig_exe_writefile(hFile, lpBuffer, nBytes, lpWritten, lpOv)
+               : WriteFile(hFile, lpBuffer, nBytes, lpWritten, lpOv);
+}
+
+// ---------------------------------------------------------------------------
+// 14-byte x86_64 absolute jump inline detour (FF 25 00 00 00 00 <abs64>)
+// Hooks libScePad.dll exports directly so calls are caught EVEN IF the game
+// resolved GetProcAddress(libScePad, ...) BEFORE hid.dll loaded bpds_core!
+// ---------------------------------------------------------------------------
+bool patch_inline_jmp64(void* target, void* detour) {
+    if (!target || !detour) return false;
+    uint8_t stub[14];
+    stub[0] = 0xFFu;
+    stub[1] = 0x25u;
+    stub[2] = 0x00u;
+    stub[3] = 0x00u;
+    stub[4] = 0x00u;
+    stub[5] = 0x00u;
+    uint64_t addr = reinterpret_cast<uint64_t>(detour);
+    std::memcpy(stub + 6, &addr, 8);
+
+    DWORD oldp = 0;
+    if (!VirtualProtect(target, sizeof(stub), PAGE_EXECUTE_READWRITE, &oldp)) {
+        return false;
+    }
+    std::memcpy(target, stub, sizeof(stub));
+    DWORD dummy = 0;
+    VirtualProtect(target, sizeof(stub), oldp, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), target, sizeof(stub));
+    return true;
+}
+
+BOOL hooked_scePadIsSupportedAudioFunction(int32_t handle) {
+    if (g_connected.load(std::memory_order_acquire)) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            log_remote(BPDS_LOG_SCEPAD, "scePadIsSupportedAudioFunction(%d) -> TRUE", handle);
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+int32_t hooked_scePadGetContainerIdInformation(int32_t handle, void* pInfo) {
+    if (g_connected.load(std::memory_order_acquire) && pInfo) {
+        GUID g{};
+        get_container_guid(&g);
+        wchar_t wstr[64]{};
+        std::swprintf(wstr, 64, L"{%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+                      g.Data1, g.Data2, g.Data3,
+                      g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3],
+                      g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
+        auto* len_out = reinterpret_cast<uint32_t*>(pInfo);
+        auto* str_out = reinterpret_cast<wchar_t*>(reinterpret_cast<uint8_t*>(pInfo) + 4);
+        std::memset(str_out, 0, 128);
+        size_t n = std::wcslen(wstr) + 1;
+        std::memcpy(str_out, wstr, n * sizeof(wchar_t));
+        *len_out = static_cast<uint32_t>(n);
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            log_remote(BPDS_LOG_SCEPAD, "scePadGetContainerIdInformation(%d) -> %ls", handle, wstr);
+        }
+        return 0;
+    }
+    return -1;
+}
+
+int32_t hooked_scePadSetAudioOutPath(int32_t handle, uint32_t path) {
+    send_audio_ctrl(static_cast<uint8_t>(path), 0xFF, 0xFF, 0xFF);
+    log_remote(BPDS_LOG_SCEPAD, "scePadSetAudioOutPath(%d, path=%u)", handle, path);
+    return g_connected.load(std::memory_order_acquire) ? 0 : -1;
+}
+
+int32_t hooked_scePadSetVolumeGain(int32_t handle, const uint8_t* pGain) {
+    if (pGain) {
+        send_audio_ctrl(3, pGain[0], pGain[1], pGain[3]);
+        log_remote(BPDS_LOG_SCEPAD, "scePadSetVolumeGain(%d, spk=%u hp=%u hap=%u)", handle, pGain[0], pGain[1], pGain[3]);
+    }
+    return g_connected.load(std::memory_order_acquire) ? 0 : -1;
+}
+
+int32_t hooked_scePadGetJackState(int32_t handle, void* pJackState) {
+    if (g_connected.load(std::memory_order_acquire)) {
+        if (pJackState) {
+            std::memset(pJackState, 0, 16);
+            auto* j = reinterpret_cast<uint32_t*>(pJackState);
+            j[0] = g_headset_plugged.load(std::memory_order_relaxed) ? 1u : 0u;
+            j[1] = g_mic_plugged.load(std::memory_order_relaxed) ? 1u : 0u;
+        }
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            log_remote(BPDS_LOG_SCEPAD, "scePadGetJackState(%d) -> hp=%d mic=%d",
+                       handle, g_headset_plugged.load() ? 1 : 0, g_mic_plugged.load() ? 1 : 0);
+        }
+        return 0;
+    }
+    return -1;
+}
+
+int32_t hooked_scePadGetControllerBusType(int32_t handle, int32_t* pBusType) {
+    if (g_connected.load(std::memory_order_acquire)) {
+        if (pBusType) *pBusType = 1; // SCE_PAD_BUS_TYPE_USB (enables full speaker/haptics UI over USB & BT!)
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            log_remote(BPDS_LOG_SCEPAD, "scePadGetControllerBusType(%d) -> 1 (USB-capable)", handle);
+        }
+        return 0;
+    }
+    return -1;
+}
+
+void hook_lib_sce_pad(HMODULE mod) {
+    if (!mod) return;
+    static std::mutex mu;
+    static std::unordered_set<HMODULE> done;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!done.insert(mod).second) return;
+    bool ok = patch_iat(mod, nullptr, "WriteFile",
+                        reinterpret_cast<void*>(&hooked_ScePadWriteFile),
+                        reinterpret_cast<void**>(&g_orig_scepad_writefile));
+
+    auto inline_hook_export = [&](const char* name, void* detour) -> bool {
+        FARPROC p = g_orig_get_proc_address ? g_orig_get_proc_address(mod, name) : GetProcAddress(mod, name);
+        return p ? patch_inline_jmp64(reinterpret_cast<void*>(p), detour) : false;
+    };
+    int hooked = 0;
+    hooked += inline_hook_export("scePadIsSupportedAudioFunction", reinterpret_cast<void*>(&hooked_scePadIsSupportedAudioFunction)) ? 1 : 0;
+    hooked += inline_hook_export("scePadGetContainerIdInformation", reinterpret_cast<void*>(&hooked_scePadGetContainerIdInformation)) ? 1 : 0;
+    hooked += inline_hook_export("scePadSetAudioOutPath", reinterpret_cast<void*>(&hooked_scePadSetAudioOutPath)) ? 1 : 0;
+    hooked += inline_hook_export("scePadSetVolumeGain", reinterpret_cast<void*>(&hooked_scePadSetVolumeGain)) ? 1 : 0;
+    hooked += inline_hook_export("scePadGetJackState", reinterpret_cast<void*>(&hooked_scePadGetJackState)) ? 1 : 0;
+    hooked += inline_hook_export("scePadGetControllerBusType", reinterpret_cast<void*>(&hooked_scePadGetControllerBusType)) ? 1 : 0;
+
+    log_remote(BPDS_LOG_SCEPAD, "Patched libScePad.dll (%p) WriteFile=%s inlineExports=%d/6",
+               mod, ok ? "OK" : "NOT_FOUND", hooked);
+}
+
+bool is_module_name(HMODULE mod, const wchar_t* target) {
+    if (!mod) return false;
+    wchar_t path[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(mod, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return false;
+    const wchar_t* s1 = std::wcsrchr(path, L'\\');
+    const wchar_t* s2 = std::wcsrchr(path, L'/');
+    const wchar_t* b = (s1 > s2) ? s1 : s2;
+    return _wcsicmp(b ? (b + 1) : path, target) == 0;
+}
+
+FARPROC WINAPI hooked_GetProcAddress(HMODULE hMod, LPCSTR lpProcName) {
+    FARPROC orig = g_orig_get_proc_address
+                       ? g_orig_get_proc_address(hMod, lpProcName)
+                       : GetProcAddress(hMod, lpProcName);
+    if (!orig || !lpProcName || reinterpret_cast<uintptr_t>(lpProcName) <= 0xFFFFu) return orig;
+
+    if (is_module_name(hMod, L"libScePad.dll")) {
+        hook_lib_sce_pad(hMod);
+        if (std::strcmp(lpProcName, "scePadIsSupportedAudioFunction") == 0) {
+            if (!g_orig_is_audio) g_orig_is_audio = reinterpret_cast<FnScePadIsSupportedAudioFunction>(orig);
+            return reinterpret_cast<FARPROC>(&hooked_scePadIsSupportedAudioFunction);
+        }
+        if (std::strcmp(lpProcName, "scePadGetContainerIdInformation") == 0) {
+            if (!g_orig_get_container_id) g_orig_get_container_id = reinterpret_cast<FnScePadGetContainerIdInfo>(orig);
+            return reinterpret_cast<FARPROC>(&hooked_scePadGetContainerIdInformation);
+        }
+        if (std::strcmp(lpProcName, "scePadSetAudioOutPath") == 0) {
+            if (!g_orig_set_audio_out_path) g_orig_set_audio_out_path = reinterpret_cast<FnScePadSetAudioOutPath>(orig);
+            return reinterpret_cast<FARPROC>(&hooked_scePadSetAudioOutPath);
+        }
+        if (std::strcmp(lpProcName, "scePadSetVolumeGain") == 0) {
+            if (!g_orig_set_volume_gain) g_orig_set_volume_gain = reinterpret_cast<FnScePadSetVolumeGain>(orig);
+            return reinterpret_cast<FARPROC>(&hooked_scePadSetVolumeGain);
+        }
+        if (std::strcmp(lpProcName, "scePadGetJackState") == 0) {
+            if (!g_orig_get_jack_state) g_orig_get_jack_state = reinterpret_cast<FnScePadGetJackState>(orig);
+            return reinterpret_cast<FARPROC>(&hooked_scePadGetJackState);
+        }
+        if (std::strcmp(lpProcName, "scePadGetControllerBusType") == 0) {
+            if (!g_orig_get_bus_type) g_orig_get_bus_type = reinterpret_cast<FnScePadGetControllerBusType>(orig);
+            return reinterpret_cast<FARPROC>(&hooked_scePadGetControllerBusType);
+        }
+    }
+    return orig;
+}
+
+// ---------------------------------------------------------------------------
+// COM CoCreateInstance / CoCreateInstanceEx Hooks (wraps IMMDeviceEnumerator
+// even when Wine COM loads C:\windows\system32\mmdevapi.dll by absolute path!)
+// ---------------------------------------------------------------------------
+using FnCoCreateInstance   = HRESULT(WINAPI*)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
+using FnCoCreateInstanceEx = HRESULT(WINAPI*)(REFCLSID, IUnknown*, DWORD, COSERVERINFO*, DWORD, MULTI_QI*);
+
+FnCoCreateInstance   g_orig_cocreate = nullptr;
+FnCoCreateInstanceEx g_orig_cocreate_ex = nullptr;
+
+inline constexpr GUID kClsidMMDeviceEnumerator = {0xBCDE0395u, 0xE52Fu, 0x467Cu, {0x8Eu, 0x3Du, 0xC4u, 0x57u, 0x92u, 0x91u, 0x69u, 0x2Eu}};
+
+HRESULT WINAPI hooked_CoCreateInstance(
+    REFCLSID rclsid, LPUNKNOWN pUnkOuter, DWORD dwClsContext, REFIID riid, LPVOID* ppv)
+{
+    HRESULT hr = g_orig_cocreate
+                     ? g_orig_cocreate(rclsid, pUnkOuter, dwClsContext, riid, ppv)
+                     : CoCreateInstance(rclsid, pUnkOuter, dwClsContext, riid, ppv);
+    if (SUCCEEDED(hr) && ppv && *ppv && pUnkOuter == nullptr &&
+        IsEqualGUID(rclsid, kClsidMMDeviceEnumerator) &&
+        (IsEqualGUID(riid, kIidIMMDeviceEnumerator) || IsEqualGUID(riid, IID_IUnknown))) {
+        auto* real_e = reinterpret_cast<IMMDeviceEnumerator*>(*ppv);
+        *ppv = static_cast<IMMDeviceEnumerator*>(new WrappedMMDeviceEnumerator(real_e));
+        static std::atomic<uint32_t> wrap_cnt{0};
+        uint32_t n = wrap_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 1 || (n % 200) == 0) {
+            log_remote(BPDS_LOG_WASAPI, "Wrapped MMDeviceEnumerator (%p) via CoCreateInstance IAT (count=%u)", real_e, n);
+        }
+    }
+    return hr;
+}
+
+HRESULT WINAPI hooked_CoCreateInstanceEx(
+    REFCLSID rclsid, IUnknown* pUnkOuter, DWORD dwClsContext,
+    COSERVERINFO* pServerInfo, DWORD dwCount, MULTI_QI* pResults)
+{
+    HRESULT hr = g_orig_cocreate_ex
+                     ? g_orig_cocreate_ex(rclsid, pUnkOuter, dwClsContext, pServerInfo, dwCount, pResults)
+                     : CoCreateInstanceEx(rclsid, pUnkOuter, dwClsContext, pServerInfo, dwCount, pResults);
+    if (SUCCEEDED(hr) && pUnkOuter == nullptr && pResults && IsEqualGUID(rclsid, kClsidMMDeviceEnumerator)) {
+        for (DWORD i = 0; i < dwCount; ++i) {
+            if (SUCCEEDED(pResults[i].hr) && pResults[i].pItf && pResults[i].pIID &&
+                (IsEqualGUID(*pResults[i].pIID, kIidIMMDeviceEnumerator) || IsEqualGUID(*pResults[i].pIID, IID_IUnknown))) {
+                auto* real_e = reinterpret_cast<IMMDeviceEnumerator*>(pResults[i].pItf);
+                pResults[i].pItf = static_cast<IMMDeviceEnumerator*>(new WrappedMMDeviceEnumerator(real_e));
+                log_remote(BPDS_LOG_WASAPI, "Wrapped MMDeviceEnumerator (%p) via CoCreateInstanceEx IAT", real_e);
+            }
+        }
+    }
+    return hr;
+}
+
+bool is_system_dll_path(const wchar_t* full_path) {
+    if (!full_path) return true;
+    wchar_t lower[MAX_PATH]{};
+    size_t i = 0;
+    for (; full_path[i] && i + 1 < MAX_PATH; ++i) {
+        wchar_t c = full_path[i];
+        lower[i] = (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c - L'A' + L'a') : c;
+    }
+    return std::wcsstr(lower, L"\\windows\\system32\\") != nullptr ||
+           std::wcsstr(lower, L"\\windows\\syswow64\\") != nullptr;
+}
+
+void patch_module_com_hooks(HMODULE mod, const wchar_t* label) {
+    if (!mod) return;
+    bool c1 = patch_iat(mod, nullptr, "CoCreateInstance",
+                        reinterpret_cast<void*>(&hooked_CoCreateInstance),
+                        reinterpret_cast<void**>(&g_orig_cocreate));
+    bool c2 = patch_iat(mod, nullptr, "CoCreateInstanceEx",
+                        reinterpret_cast<void*>(&hooked_CoCreateInstanceEx),
+                        reinterpret_cast<void**>(&g_orig_cocreate_ex));
+    if (c1 || c2) {
+        log_remote(BPDS_LOG_WASAPI, "Patched COM IAT in %ls (CoCreateInstance=%d Ex=%d)",
+                   label ? label : L"module", c1 ? 1 : 0, c2 ? 1 : 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ntdll!LdrRegisterDllNotification for late-loaded libScePad / SDL / plugin DLLs
+// ---------------------------------------------------------------------------
+struct LDR_UNICODE_STRING { USHORT Length; USHORT MaximumLength; PWSTR Buffer; };
+struct LDR_DLL_LOADED_NOTIFICATION_DATA {
+    ULONG Flags;
+    const LDR_UNICODE_STRING* FullDllName;
+    const LDR_UNICODE_STRING* BaseDllName;
+    PVOID DllBase;
+    ULONG SizeOfImage;
+};
+using FnLdrDllNotification = void(CALLBACK*)(ULONG Reason, const void* Data, PVOID Context);
+using FnLdrRegisterDllNotification = LONG(NTAPI*)(ULONG Flags, FnLdrDllNotification Fn, PVOID Context, PVOID* Cookie);
+
+PVOID g_ldr_cookie = nullptr;
+
+void CALLBACK on_dll_loaded(ULONG reason, const void* data, PVOID) {
+    if (reason != 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */ || !data) return;
+    auto* info = reinterpret_cast<const LDR_DLL_LOADED_NOTIFICATION_DATA*>(data);
+    if (!info->BaseDllName || !info->BaseDllName->Buffer || !info->DllBase) return;
+
+    std::wstring name(info->BaseDllName->Buffer, info->BaseDllName->Length / sizeof(wchar_t));
+    HMODULE mod = reinterpret_cast<HMODULE>(info->DllBase);
+
+    if (_wcsicmp(name.c_str(), L"libScePad.dll") == 0) {
+        hook_lib_sce_pad(mod);
+    } else if (_wcsicmp(name.c_str(), L"SDL2.dll") == 0 || _wcsicmp(name.c_str(), L"SDL3.dll") == 0) {
+        patch_iat(mod, nullptr, "WriteFile",
+                  reinterpret_cast<void*>(&hooked_GenericWriteFile),
+                  reinterpret_cast<void**>(&g_orig_exe_writefile));
+        patch_iat(mod, nullptr, "CloseHandle",
+                  reinterpret_cast<void*>(&hooked_CloseHandle),
+                  reinterpret_cast<void**>(&g_orig_close_handle));
+        log_remote(BPDS_LOG_HID, "Hooked %ls WriteFile/CloseHandle IAT for raw DualSense HID", name.c_str());
+    }
+    if (info->FullDllName && info->FullDllName->Buffer) {
+        std::wstring full(info->FullDllName->Buffer, info->FullDllName->Length / sizeof(wchar_t));
+        if (!is_system_dll_path(full.c_str()) && _wcsicmp(name.c_str(), L"bpds_core.dll") != 0) {
+            patch_module_com_hooks(mod, name.c_str());
+        }
+    }
+}
+
+void install_core_hooks() {
+    if (is_excluded_process()) return;
+
+    g_pid = GetCurrentProcessId();
+    wchar_t path[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    const wchar_t* s1 = std::wcsrchr(path, L'\\');
+    const wchar_t* s2 = std::wcsrchr(path, L'/');
+    const wchar_t* wname = (s1 > s2 ? s1 : s2);
+    wname = wname ? (wname + 1) : path;
+    WideCharToMultiByte(CP_UTF8, 0, wname, -1, g_exe_name, sizeof(g_exe_name), nullptr, nullptr);
+
+    query_hello_sync();
+    log_remote(BPDS_LOG_IPC, "bpds_core attached to %s (PID %u, connected=%d, transport=%u)",
+               g_exe_name, g_pid, g_connected.load() ? 1 : 0, g_transport.load());
+
+    HMODULE exe = GetModuleHandleW(nullptr);
+    patch_iat(exe, nullptr, "GetProcAddress",
+              reinterpret_cast<void*>(&hooked_GetProcAddress),
+              reinterpret_cast<void**>(&g_orig_get_proc_address));
+    patch_iat(exe, nullptr, "WriteFile",
+              reinterpret_cast<void*>(&hooked_GenericWriteFile),
+              reinterpret_cast<void**>(&g_orig_exe_writefile));
+    patch_iat(exe, nullptr, "CloseHandle",
+              reinterpret_cast<void*>(&hooked_CloseHandle),
+              reinterpret_cast<void**>(&g_orig_close_handle));
+    patch_module_com_hooks(exe, L"main-exe");
+
+    // Also patch already-loaded libScePad.dll if present
+    if (HMODULE sce = GetModuleHandleW(L"libScePad.dll")) {
+        hook_lib_sce_pad(sce);
+    }
+    if (HMODULE sdl2 = GetModuleHandleW(L"SDL2.dll")) {
+        patch_iat(sdl2, nullptr, "WriteFile",
+                  reinterpret_cast<void*>(&hooked_GenericWriteFile),
+                  reinterpret_cast<void**>(&g_orig_exe_writefile));
+    }
+    if (HMODULE sdl3 = GetModuleHandleW(L"SDL3.dll")) {
+        patch_iat(sdl3, nullptr, "WriteFile",
+                  reinterpret_cast<void*>(&hooked_GenericWriteFile),
+                  reinterpret_cast<void**>(&g_orig_exe_writefile));
+    }
+
+    // Register dynamic DLL load notifications so late-loaded libScePad / SDL get hooked automatically
+    if (HMODULE ntdll = GetModuleHandleA("ntdll.dll")) {
+        auto reg = reinterpret_cast<FnLdrRegisterDllNotification>(GetProcAddress(ntdll, "LdrRegisterDllNotification"));
+        if (reg) {
+            reg(0, &on_dll_loaded, nullptr, &g_ldr_cookie);
+        }
+    }
+
+    // Background 400ms heartbeat: keeps controller/jack/transport state + live debug_logging mask in sync!
+    std::thread([]() {
+        while (true) {
+            Sleep(400);
+            query_hello_sync();
+        }
+    }).detach();
+}
+
+std::once_flag g_init_once;
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Internal bridge functions called by wasapi_virtual_device.hpp
+// ---------------------------------------------------------------------------
+void log_remote(uint32_t category, const char* fmt, ...) {
+    if (!g_log_enabled.load(std::memory_order_relaxed)) return;
+    if ((g_log_mask.load(std::memory_order_relaxed) & category) == 0u) return;
+
+    BpdsMsgLogEvent ev{};
+    ev.hdr.magic = BPDS_IPC_MAGIC;
+    ev.hdr.version = BPDS_IPC_VERSION;
+    ev.hdr.type = BPDS_MSG_LOG_EVENT;
+    ev.hdr.payload_size = sizeof(BpdsMsgLogEvent) - sizeof(BpdsHeader);
+    ev.hdr.seq = g_seq.fetch_add(1, std::memory_order_relaxed);
+    ev.pid = g_pid;
+    ev.category = category;
+    std::strncpy(ev.exe_name, g_exe_name, sizeof(ev.exe_name) - 1);
+
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(ev.message, sizeof(ev.message), fmt, ap);
+    va_end(ap);
+    send_udp(&ev, sizeof(ev));
+}
+
+bool is_controller_connected()   { return g_connected.load(std::memory_order_acquire); }
+bool is_usb_audio_managed()      { return g_usb_audio_managed.load(std::memory_order_acquire); }
+bool is_usb_direct_passthrough() { return g_usb_direct_passthrough.load(std::memory_order_acquire); }
+
+void get_container_guid(GUID* out_guid) {
+    if (!out_guid) return;
+    std::lock_guard<std::mutex> lk(g_guid_mu);
+    *out_guid = g_container_guid;
+}
+
+void send_audio_4ch(const int16_t* pcm4ch, uint16_t frames, uint8_t ch_flags, uint16_t epoch) {
+    constexpr uint16_t kMaxChunk = 240;
+    uint16_t off = 0;
+    uint8_t pkt[sizeof(BpdsMsgAudio4ch) + kMaxChunk * 4 * sizeof(int16_t)];
+    while (off < frames) {
+        uint16_t n = std::min<uint16_t>(kMaxChunk, frames - off);
+        auto* msg = reinterpret_cast<BpdsMsgAudio4ch*>(pkt);
+        msg->hdr.magic = BPDS_IPC_MAGIC;
+        msg->hdr.version = BPDS_IPC_VERSION;
+        msg->hdr.type = BPDS_MSG_AUDIO_4CH;
+        msg->hdr.flags = ch_flags;
+        msg->hdr.payload_size = static_cast<uint16_t>(4 + n * 4 * sizeof(int16_t));
+        msg->hdr.seq = g_seq.fetch_add(1, std::memory_order_relaxed);
+        msg->frame_count = n;
+        msg->client_epoch = epoch;
+        std::memcpy(pkt + sizeof(BpdsMsgAudio4ch), pcm4ch + off * 4, n * 4 * sizeof(int16_t));
+        send_udp(pkt, static_cast<int>(sizeof(BpdsMsgAudio4ch) + n * 4 * sizeof(int16_t)));
+        off += n;
+    }
+}
+
+void send_audio_ctrl(uint8_t path, uint8_t spk_vol, uint8_t hp_vol, uint8_t hap_vol) {
+    BpdsMsgAudioCtrl msg{};
+    msg.hdr.magic = BPDS_IPC_MAGIC;
+    msg.hdr.version = BPDS_IPC_VERSION;
+    msg.hdr.type = BPDS_MSG_AUDIO_CTRL;
+    msg.hdr.payload_size = sizeof(BpdsMsgAudioCtrl) - sizeof(BpdsHeader);
+    msg.hdr.seq = g_seq.fetch_add(1, std::memory_order_relaxed);
+    msg.audio_out_path = path;
+    msg.speaker_vol = spk_vol;
+    msg.headphone_vol = hp_vol;
+    msg.haptics_vol = hap_vol;
+    send_udp(&msg, sizeof(msg));
+}
+
+} // namespace bpds_win
+
+// ---------------------------------------------------------------------------
+// Exported C API called by hid.dll & mmdevapi.dll proxies
+// ---------------------------------------------------------------------------
+extern "C" {
+
+void WINAPI bpds_core_ensure_init(void) {
+    std::call_once(bpds_win::g_init_once, []() { bpds_win::install_core_hooks(); });
+}
+
+void WINAPI bpds_core_on_hid_get_attributes(HANDLE hid_handle, uint16_t vid, uint16_t pid) {
+    bpds_core_ensure_init();
+    if (vid == DS5_VENDOR_ID && (pid == DS5_PRODUCT_ID || pid == DS5_EDGE_PRODUCT_ID)) {
+        bpds_win::prune_stale_hid_handles();
+        std::lock_guard<std::mutex> lk(bpds_win::g_hid_handles_mu);
+        if (bpds_win::g_ds5_hid_handles.insert(hid_handle).second) {
+            bpds_win::log_remote(BPDS_LOG_HID, "Tracked DualSense HID handle %p (VID=%04x PID=%04x)",
+                                 hid_handle, vid, pid);
+        }
+    }
+}
+
+BOOL WINAPI bpds_core_on_hid_set_output_report(HANDLE hid_handle, const void* buf, ULONG len) {
+    bpds_core_ensure_init();
+    if (!bpds_win::g_connected.load(std::memory_order_acquire)) return FALSE;
+    if (!bpds_win::is_dualsense_output_report(buf, len)) return FALSE;
+    // In wired direct 0-hop mode, let USB 0x02 pass straight through real HidD_SetOutputReport!
+    if (bpds_win::g_usb_direct_passthrough.load(std::memory_order_acquire) &&
+        len == DS5_USB_REPORT_SIZE && reinterpret_cast<const uint8_t*>(buf)[0] == DS5_USB_REPORT_ID) {
+        return FALSE;
+    }
+    bool tracked = false;
+    {
+        std::lock_guard<std::mutex> lk(bpds_win::g_hid_handles_mu);
+        tracked = (bpds_win::g_ds5_hid_handles.find(hid_handle) != bpds_win::g_ds5_hid_handles.end());
+    }
+    if (tracked) {
+        bpds_win::send_hid_output(buf, len, 2 /* HidD_SetOutputReport */);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+HRESULT WINAPI bpds_core_wrap_mmdev_enumerator(void* raw_enum, void** out_wrapped) {
+    bpds_core_ensure_init();
+    if (!raw_enum || !out_wrapped) return E_POINTER;
+    auto* real_e = reinterpret_cast<IMMDeviceEnumerator*>(raw_enum);
+    *out_wrapped = static_cast<IMMDeviceEnumerator*>(new bpds_win::WrappedMMDeviceEnumerator(real_e));
+    bpds_win::log_remote(BPDS_LOG_WASAPI, "Wrapped MMDeviceEnumerator (%p) via mmdevapi!DllGetClassObject", raw_enum);
+    return S_OK;
+}
+
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(hinst);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        BpdsHeader bye{};
+        bye.magic = BPDS_IPC_MAGIC;
+        bye.version = BPDS_IPC_VERSION;
+        bye.type = BPDS_MSG_GOODBYE;
+        bpds_win::send_udp(&bye, sizeof(bye));
+    }
+    return TRUE;
+}
+
+} // extern "C"

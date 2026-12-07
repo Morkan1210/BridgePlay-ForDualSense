@@ -1,0 +1,26 @@
+LIBRARY mmdevapi
+EXPORTS
+    proxy_ord2 @2 NONAME
+    proxy_ord3 @3 NONAME
+    proxy_ord4 @4 NONAME
+    proxy_ord5 @5 NONAME
+    proxy_ord6 @6 NONAME
+    proxy_ord7 @7 NONAME
+    proxy_ord8 @8 NONAME
+    proxy_ord9 @9 NONAME
+    proxy_ord10 @10 NONAME
+    proxy_ord11 @11 NONAME
+    proxy_ord12 @12 NONAME
+    proxy_ord13 @13 NONAME
+    proxy_ord14 @14 NONAME
+    proxy_ord15 @15 NONAME
+    proxy_ord16 @16 NONAME
+    ActivateAudioInterfaceAsync = proxy_ActivateAudioInterfaceAsync @17
+    DllCanUnloadNow = proxy_DllCanUnloadNow @18
+    DllGetClassObject = proxy_DllGetClassObject @19
+    DllRegisterServer = proxy_DllRegisterServer @20
+    DllUnregisterServer = proxy_DllUnregisterServer @21
+    DriverProc = proxy_DriverProc @22
+    auxMessage = proxy_auxMessage @23
+    midMessage = proxy_midMessage @24
+    modMessage = proxy_modMessage @25
