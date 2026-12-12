@@ -31,6 +31,7 @@ clang++ -std=c++20 -O2 -Wall -Wextra -fobjc-arc \
     "$ROOT/daemon/ds5_audio_engine.mm" \
     "$ROOT/daemon/ds5_usb_audio.mm" \
     "$ROOT/daemon/ds5_usb_hid.mm" \
+    "$ROOT/daemon/ds5_usb_mic.mm" \
     "$ROOT/daemon/ds5_bt_transport.mm" \
     "$ROOT/daemon/ds5_device_manager.mm" \
     "$ROOT/daemon/ipc_server.mm" \
@@ -87,6 +88,10 @@ echo "==> Building unit tests..."
 clang++ -std=c++20 -O2 -Wall -Wextra -I"$ROOT" \
     "$ROOT/tests/test_ds5_protocol.cpp" \
     -o "$OUT/tests/test_ds5_protocol"
+
+clang++ -std=c++20 -O2 -Wall -Wextra -I"$ROOT" \
+    "$ROOT/tests/test_mic_cmd.cpp" \
+    -o "$OUT/tests/test_mic_cmd"
 
 clang++ -std=c++20 -O2 -Wall -Wextra -I"$ROOT" $OPUS_CFLAGS \
     "$ROOT/tests/test_audio_resampler.cpp" \

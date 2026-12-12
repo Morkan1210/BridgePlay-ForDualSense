@@ -102,11 +102,18 @@ bpds audio-devices                         # List available macOS CoreAudio outp
 bpds probe-active                          # Live in-game Active-Mode 0x32/33/34/36/39 throughput benchmark
 bpds probe-opus                            # Isolated 0x32 24 kbps Opus codec listening probe
 bpds test-speaker / test-haptics / test-triggers
+bpds mic [status]                          # USB microphone: device, gain, mute, in-use
+bpds mic gain 50                           # Input gain 0..100 (about 50 is a good speech level; 100 clips)
+bpds mic mute / unmute                     # Mute or unmute the controller microphone
 bpds log on [--cat all|usb,bt,audio,hid,triggers,wasapi,scepad,ipc]
 bpds log off                               # Detailed daily logging (OFF by default)
 ```
 
 ---
+
+### Controller microphone
+
+Over **USB-C** the DualSense microphone is a normal macOS input device (2 ch, 48 kHz), so apps and Wine games can already record from it; use `bpds mic gain` to set a sensible level, because macOS may leave it near zero. Over **Bluetooth** macOS does not expose the microphone at all: the controller's Bluetooth HID descriptor declares no audio input report, so there is no input stream for the daemon to read.
 
 ## Clean Uninstall
 
