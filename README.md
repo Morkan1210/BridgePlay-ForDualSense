@@ -98,6 +98,7 @@ bpds config bt_speaker_mode bt_experimental # Default: 0x33 100% HD haptics + bu
 bpds config bt_speaker_mode auto           # Alternative: route BT controller speaker cleanly to Mac/AirPods
 bpds config speaker_output_device "AirPods" # Dedicated CoreAudio device for auto/mac_audio mode (or "default")
 bpds config usb_audio_mode direct          # Zero-hop USB 4ch passthrough ("direct" or "daemon")
+# Note: `bpds test-speaker` / `test-haptics` switch to "daemon" mode for the duration of the test and then restore "direct" automatically (config.json is not changed).
 bpds audio-devices                         # List available macOS CoreAudio output devices
 bpds probe-active                          # Live in-game Active-Mode 0x32/33/34/36/39 throughput benchmark
 bpds probe-opus                            # Isolated 0x32 24 kbps Opus codec listening probe

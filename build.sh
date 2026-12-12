@@ -88,6 +88,10 @@ clang++ -std=c++20 -O2 -Wall -Wextra -I"$ROOT" \
     "$ROOT/tests/test_ds5_protocol.cpp" \
     -o "$OUT/tests/test_ds5_protocol"
 
+clang++ -std=c++20 -O2 -Wall -Wextra -I"$ROOT" \
+    "$ROOT/tests/test_mode_override.cpp" \
+    -o "$OUT/tests/test_mode_override"
+
 clang++ -std=c++20 -O2 -Wall -Wextra -I"$ROOT" $OPUS_CFLAGS \
     "$ROOT/tests/test_audio_resampler.cpp" \
     $OPUS_LIBS \
