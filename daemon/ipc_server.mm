@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 
 #include "daemon/daemon_state.hpp"
+#include "daemon/ds5_usb_mic.hpp"
+#include "daemon/mic_cmd.hpp"
 #include "daemon/logger.hpp"
 
 #include <arpa/inet.h>
@@ -15,6 +17,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace bpds {
 
@@ -38,6 +41,20 @@ const char* transport_name(uint8_t t) {
         case BPDS_TRANSPORT_BT_HID:   return "BT_HID";
         default:                      return "NONE";
     }
+}
+
+std::string format_usb_mic(const UsbMicInfo& m, uint8_t transport) {
+    if (!m.present) {
+        return transport == BPDS_TRANSPORT_USB
+                   ? "not found (USB audio device not ready)"
+                   : "unavailable (macOS exposes the controller mic over USB only)";
+    }
+    std::ostringstream o;
+    o << m.channels << "ch " << static_cast<int>(m.sample_rate / 1000.0 + 0.5) << " kHz";
+    if (m.volume_supported) o << ", gain " << static_cast<int>(m.volume * 100.0f + 0.5f) << "%";
+    if (m.mute_supported) o << ", " << (m.muted ? "MUTED" : "unmuted");
+    o << (m.in_use ? ", in use" : ", idle");
+    return o.str();
 }
 
 std::string build_status_text(DaemonContext* ctx) {
@@ -68,6 +85,7 @@ std::string build_status_text(DaemonContext* ctx) {
         << (ctx->battery_charging.load() ? " (charging)" : "") << "\n"
         << "  3.5mm Jack:      headset=" << (ctx->headset_plugged.load() ? "YES" : "no")
         << ", mic=" << (ctx->mic_plugged.load() ? "YES" : "no") << "\n"
+        << "  USB Mic:         " << format_usb_mic(usb_mic_query(), tr) << "\n"
         << "  Active Game:     " << game_str << "\n"
         << "  Audio Config:    vol=" << static_cast<int>(cfg.speaker_volume)
         << " preamp=" << static_cast<int>(cfg.speaker_preamp)
@@ -247,6 +265,30 @@ std::string handle_ctrl_command(DaemonContext* ctx, const std::string& raw_cmd) 
         }).detach();
         return "Playing left->right 3 kHz HD haptics sweep (1.5s) on " +
                std::string(transport_name(ctx->active_transport.load())) + "...\n";
+    }
+    if (cmd == "mic") {
+        std::vector<std::string> args;
+        for (std::string a; iss >> a;) args.push_back(a);
+        MicCmd mc;
+        if (!parse_mic_cmd(args, mc)) {
+            return "Usage: bpds mic [status] | gain <0-100> | mute | unmute\n";
+        }
+        uint8_t tr = ctx->active_transport.load();
+        UsbMicInfo before = usb_mic_query();
+        if (mc.action == MicAction::Status) {
+            return "USB Mic: " + format_usb_mic(before, tr) + "\n";
+        }
+        if (!before.present) {
+            return "No USB DualSense microphone found. " + format_usb_mic(before, tr) + ".\n";
+        }
+        bool ok = false;
+        if (mc.action == MicAction::SetGain) {
+            ok = usb_mic_set_volume(static_cast<float>(mc.gain_percent) / 100.0f);
+        } else {
+            ok = usb_mic_set_mute(mc.action == MicAction::Mute);
+        }
+        if (!ok) return "Failed to change the microphone setting (not supported by this device).\n";
+        return "USB Mic: " + format_usb_mic(usb_mic_query(), tr) + "\n";
     }
     if (cmd == "test-triggers") {
         if (ctx->active_transport.load() == BPDS_TRANSPORT_NONE) {
