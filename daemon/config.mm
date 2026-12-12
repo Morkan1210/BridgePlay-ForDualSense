@@ -168,6 +168,71 @@ Config ConfigManager::load_or_create() {
     return cfg;
 }
 
+namespace {
+NSDictionary* read_config_dict() {
+    NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:ConfigManager::config_path().c_str()]];
+    if (!data) return nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    return [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary*)obj : nil;
+}
+
+bool write_config_dict(NSDictionary* dict) {
+    NSData* json = [NSJSONSerialization dataWithJSONObject:dict
+                                                   options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
+                                                     error:nil];
+    if (!json) return false;
+    std::string tmp = ConfigManager::config_path() + ".tmp";
+    std::string dst = ConfigManager::config_path();
+    if (![json writeToFile:[NSString stringWithUTF8String:tmp.c_str()] atomically:NO]) return false;
+    return std::rename(tmp.c_str(), dst.c_str()) == 0;
+}
+} // namespace
+
+std::map<std::string, Profile> ConfigManager::load_profiles() {
+    std::map<std::string, Profile> out;
+    @autoreleasepool {
+        NSDictionary* profiles = read_config_dict()[@"profiles"];
+        if (![profiles isKindOfClass:[NSDictionary class]]) return out;
+        for (NSString* name in profiles) {
+            NSDictionary* v = profiles[name];
+            if (![name isKindOfClass:[NSString class]] || ![v isKindOfClass:[NSDictionary class]]) continue;
+            Profile p;
+            if ([v[@"speaker_volume"] isKindOfClass:[NSNumber class]]) {
+                p.speaker_volume = static_cast<uint8_t>(std::clamp([v[@"speaker_volume"] intValue], 0, 100));
+            }
+            if ([v[@"speaker_preamp"] isKindOfClass:[NSNumber class]]) {
+                p.speaker_preamp = static_cast<uint8_t>(std::clamp([v[@"speaker_preamp"] intValue], 0, 7));
+            }
+            if ([v[@"haptics_gain"] isKindOfClass:[NSNumber class]]) {
+                p.haptics_gain = std::clamp([v[@"haptics_gain"] floatValue], 0.0f, 2.0f);
+            }
+            if ([v[@"trigger_reduction"] isKindOfClass:[NSNumber class]]) {
+                p.trigger_reduction = static_cast<uint8_t>(std::clamp([v[@"trigger_reduction"] intValue], 0, 7));
+            }
+            out[std::string([name UTF8String])] = p;
+        }
+    }
+    return out;
+}
+
+bool ConfigManager::save_profiles(const std::map<std::string, Profile>& profiles) {
+    @autoreleasepool {
+        ensure_dir(config_dir());
+        NSMutableDictionary* dict = [NSMutableDictionary dictionaryWithDictionary:read_config_dict() ?: @{}];
+        NSMutableDictionary* pd = [NSMutableDictionary dictionary];
+        for (const auto& kv : profiles) {
+            pd[[NSString stringWithUTF8String:kv.first.c_str()]] = @{
+                @"speaker_volume": @(kv.second.speaker_volume),
+                @"speaker_preamp": @(kv.second.speaker_preamp),
+                @"haptics_gain": @(kv.second.haptics_gain),
+                @"trigger_reduction": @(kv.second.trigger_reduction),
+            };
+        }
+        if (pd.count) dict[@"profiles"] = pd; else [dict removeObjectForKey:@"profiles"];
+        return write_config_dict(dict);
+    }
+}
+
 bool ConfigManager::save(const Config& cfg) {
     @autoreleasepool {
         ensure_dir(config_dir());
@@ -184,6 +249,13 @@ bool ConfigManager::save(const Config& cfg) {
             @"debug_logging": @(cfg.debug_logging),
             @"debug_categories": [NSString stringWithUTF8String:format_categories(cfg.debug_categories).c_str()],
         };
+        // Preserve user profiles: they live in the same file but are not part of Config.
+        NSDictionary* existing_profiles = read_config_dict()[@"profiles"];
+        if ([existing_profiles isKindOfClass:[NSDictionary class]] && existing_profiles.count) {
+            NSMutableDictionary* merged = [NSMutableDictionary dictionaryWithDictionary:dict];
+            merged[@"profiles"] = existing_profiles;
+            dict = merged;
+        }
         NSError* err = nil;
         NSData* json = [NSJSONSerialization dataWithJSONObject:dict
                                                        options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys

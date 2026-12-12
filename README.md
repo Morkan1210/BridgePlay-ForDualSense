@@ -102,11 +102,19 @@ bpds audio-devices                         # List available macOS CoreAudio outp
 bpds probe-active                          # Live in-game Active-Mode 0x32/33/34/36/39 throughput benchmark
 bpds probe-opus                            # Isolated 0x32 24 kbps Opus codec listening probe
 bpds test-speaker / test-haptics / test-triggers
+bpds profile                               # List built-in and saved profiles (marks the current one)
+bpds profile apply subtle                  # Apply a profile live (haptics 0.5x); also: strong, light-triggers, quiet, default
+bpds profile save my-game                  # Save the current haptics/trigger/speaker settings under a name
+bpds profile show|delete my-game           # Inspect or remove a saved profile
 bpds log on [--cat all|usb,bt,audio,hid,triggers,wasapi,scepad,ipc]
 bpds log off                               # Detailed daily logging (OFF by default)
 ```
 
 ---
+
+### Profiles
+
+A profile is a named snapshot of `haptics_gain`, `trigger_reduction`, `speaker_volume` and `speaker_preamp`. Try the built-ins with `bpds profile apply subtle` followed by `bpds test-haptics`, tune values with `bpds config`, then keep your favourite with `bpds profile save <name>`. Applying a profile updates `config.json` like any `bpds config` change and takes effect live. Your profiles are stored under `"profiles"` in the same file and survive other config changes.
 
 ## Clean Uninstall
 
