@@ -248,6 +248,30 @@ std::string handle_ctrl_command(DaemonContext* ctx, const std::string& raw_cmd) 
         return "Playing left->right 3 kHz HD haptics sweep (1.5s) on " +
                std::string(transport_name(ctx->active_transport.load())) + "...\n";
     }
+    if (cmd == "touch") {
+        if (ctx->active_transport.load() == BPDS_TRANSPORT_NONE) {
+            return "No DualSense connected.\n";
+        }
+        Ds5TouchState t;
+        uint64_t updated = 0;
+        {
+            std::lock_guard<std::mutex> lk(ctx->touch_mutex);
+            t = ctx->touch;
+            updated = ctx->touch_updated_ms;
+        }
+        uint64_t now = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        uint64_t age = (updated == 0 || now < updated) ? 99999u : (now - updated);
+        // Machine-readable single line, parsed by `bpds touch`.
+        char line[200];
+        std::snprintf(line, sizeof(line), "touch %d %d %d %u %u %u %d %u %u %u %llu\n",
+                      updated != 0 ? 1 : 0, t.click ? 1 : 0,
+                      t.finger[0].down ? 1 : 0, t.finger[0].id, t.finger[0].x, t.finger[0].y,
+                      t.finger[1].down ? 1 : 0, t.finger[1].id, t.finger[1].x, t.finger[1].y,
+                      static_cast<unsigned long long>(age));
+        return line;
+    }
     if (cmd == "test-triggers") {
         if (ctx->active_transport.load() == BPDS_TRANSPORT_NONE) {
             return "No DualSense connected.\n";

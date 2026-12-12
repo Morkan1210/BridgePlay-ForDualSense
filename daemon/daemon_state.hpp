@@ -63,6 +63,11 @@ struct DaemonContext {
     std::atomic<bool>    battery_charging{false};
     std::atomic<uint8_t> default_audio_epoch{0};
 
+    // Latest touchpad state from controller input reports (updated at the report rate, ~250 Hz)
+    std::mutex     touch_mutex;
+    Ds5TouchState  touch{};
+    uint64_t       touch_updated_ms = 0;
+
     // Game-reported audio control state
     std::atomic<uint8_t> game_audio_path{DS5_AUDIO_PATH_SPEAKER};
     std::atomic<uint8_t> game_spk_vol{0x64};
