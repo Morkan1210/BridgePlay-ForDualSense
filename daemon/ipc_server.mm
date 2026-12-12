@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 
 #include "daemon/daemon_state.hpp"
+#include "daemon/mode_override.hpp"
 #include "daemon/logger.hpp"
 
 #include <arpa/inet.h>
@@ -13,6 +14,8 @@
 #include <cstdio>
 #include <cstring>
 #include <sstream>
+#include <functional>
+#include <chrono>
 #include <string>
 #include <thread>
 
@@ -96,6 +99,52 @@ std::string build_status_text(DaemonContext* ctx) {
         << "  BT Write Lat:    avg=" << avg_ms << " ms, max=" << max_ms << " ms (n=" << wc << ")\n";
     return oss.str();
 }
+
+// In USB "direct" mode the daemon's CoreAudio path is bypassed (Wine games write straight to the
+// controller), so the injected test tone would never reach the device. For the duration of a test we
+// switch the live mode to "daemon" (not saved to config.json) and restore it afterwards.
+UsbModeOverride g_usb_override;
+
+bool test_needs_mode_switch(DaemonContext* ctx) {
+    return ctx->active_transport.load() == BPDS_TRANSPORT_USB &&
+           ctx->snapshot_config().usb_audio_mode == UsbAudioMode::Direct;
+}
+
+void refresh_usb_audio(DaemonContext*) {
+    DeviceManager::instance().refresh_active_transport();
+    if (UsbHidTransport::instance().is_attached()) UsbHidTransport::instance().send_audio_init();
+}
+
+// Runs a test tone with the right USB audio mode, restoring the user's mode when it finishes.
+void run_test_with_usb_mode(DaemonContext* ctx, std::function<void()> body) {
+    bool switched = false;
+    if (ctx->active_transport.load() == BPDS_TRANSPORT_USB) {
+        std::lock_guard<std::mutex> lk(ctx->cfg_mutex);
+        switched = g_usb_override.begin(ctx->cfg.usb_audio_mode);
+    }
+    if (switched) {
+        refresh_usb_audio(ctx);
+        // Wait (briefly) for the daemon-managed CoreAudio path to come up.
+        for (int i = 0; i < 40 && !ctx->usb_audio_ready.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    body();
+    if (ctx->active_transport.load() == BPDS_TRANSPORT_USB) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));  // let the ring drain
+        bool restored = false;
+        {
+            std::lock_guard<std::mutex> lk(ctx->cfg_mutex);
+            restored = g_usb_override.end(ctx->cfg.usb_audio_mode);
+        }
+        if (restored) refresh_usb_audio(ctx);
+    } else {
+        std::lock_guard<std::mutex> lk(ctx->cfg_mutex);
+        g_usb_override.end(ctx->cfg.usb_audio_mode);
+    }
+}
+
+const char* kAutoModeNote = "Using daemon audio mode for this test; usb_audio_mode returns to 'direct' afterwards.\n";
 
 std::string handle_ctrl_command(DaemonContext* ctx, const std::string& raw_cmd) {
     std::istringstream iss(raw_cmd);
@@ -187,6 +236,7 @@ std::string handle_ctrl_command(DaemonContext* ctx, const std::string& raw_cmd) 
             else if (key == "trigger_reduction") ctx->cfg.trigger_reduction = static_cast<uint8_t>(std::clamp(std::stoi(val), 0, 7));
             else if (key == "usb_audio_mode") {
                 ctx->cfg.usb_audio_mode = (val == "daemon") ? UsbAudioMode::Daemon : UsbAudioMode::Direct;
+                g_usb_override.cancel();   // an explicit choice wins over any pending test restore
             } else if (key == "bt_transport") {
                 if (val == "l2cap") ctx->cfg.bt_transport = BtTransportPref::L2CAP;
                 else if (val == "hid") ctx->cfg.bt_transport = BtTransportPref::HID;
@@ -232,20 +282,24 @@ std::string handle_ctrl_command(DaemonContext* ctx, const std::string& raw_cmd) 
         if (ctx->active_transport.load() == BPDS_TRANSPORT_NONE) {
             return "No DualSense connected.\n";
         }
-        std::thread([freq, sec]() {
-            AudioEngine::instance().inject_test_tone(freq, sec, 0.50f, false);
+        const bool note = test_needs_mode_switch(ctx);
+        std::thread([ctx, freq, sec]() {
+            run_test_with_usb_mode(ctx, [&]() { AudioEngine::instance().inject_test_tone(freq, sec, 0.50f, false); });
         }).detach();
-        return "Playing speaker test tone (" + std::to_string(static_cast<int>(freq)) + " Hz, " +
+        return std::string(note ? kAutoModeNote : "") +
+               "Playing speaker test tone (" + std::to_string(static_cast<int>(freq)) + " Hz, " +
                std::to_string(sec) + "s) on " + transport_name(ctx->active_transport.load()) + "...\n";
     }
     if (cmd == "test-haptics") {
         if (ctx->active_transport.load() == BPDS_TRANSPORT_NONE) {
             return "No DualSense connected.\n";
         }
-        std::thread([]() {
-            AudioEngine::instance().inject_test_tone(80.0f, 1.5f, 0.75f, true);
+        const bool note = test_needs_mode_switch(ctx);
+        std::thread([ctx]() {
+            run_test_with_usb_mode(ctx, []() { AudioEngine::instance().inject_test_tone(80.0f, 1.5f, 0.75f, true); });
         }).detach();
-        return "Playing left->right 3 kHz HD haptics sweep (1.5s) on " +
+        return std::string(note ? kAutoModeNote : "") +
+               "Playing left->right 3 kHz HD haptics sweep (1.5s) on " +
                std::string(transport_name(ctx->active_transport.load())) + "...\n";
     }
     if (cmd == "test-triggers") {
