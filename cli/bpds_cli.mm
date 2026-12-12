@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <csignal>
 
 #include <algorithm>
 #include <cstdio>
@@ -389,6 +390,7 @@ void print_usage() {
         "  bpds test-speaker [--freq 440 --sec 1.5]     Play continuous speaker test tone (verifies preamp)\n"
         "  bpds test-haptics                            Run left->right 3 kHz HD haptics sweep\n"
         "  bpds test-triggers                           Run 3-stage adaptive trigger test on L2/R2\n"
+        "  bpds touch [--watch]                         Show touchpad fingers and click (live grid with --watch)\n"
         "  bpds config [key value]                      Inspect or live-update config.json\n"
         "  bpds audio-devices                           List macOS CoreAudio output devices (for speaker_output_device)\n"
         "  bpds reload                                  Hot-reload config.json into running daemon\n"
@@ -398,6 +400,86 @@ void print_usage() {
         "  bpds log tail [--daemon|--game|--metrics]    Live-tail today's logs\n"
         "  bpds log path [YYYY-MM-DD]                   Print log archive path for date\n"
         "  bpds log clean [--keep-days 7]               Clean archived daily logs older than N days\n");
+}
+
+struct TouchSample {
+    int have = 0, click = 0;
+    int d[2] = {0, 0};
+    unsigned id[2] = {0, 0}, x[2] = {0, 0}, y[2] = {0, 0};
+    unsigned long long age_ms = 0;
+};
+
+bool fetch_touch(TouchSample& t, std::string& err) {
+    std::string resp;
+    if (!send_daemon_cmd("touch", resp)) {
+        err = "bpds-daemon is not running. Run 'bpds install-daemon' first.";
+        return false;
+    }
+    int n = std::sscanf(resp.c_str(), "touch %d %d %d %u %u %u %d %u %u %u %llu", &t.have, &t.click, &t.d[0],
+                        &t.id[0], &t.x[0], &t.y[0], &t.d[1], &t.id[1], &t.x[1], &t.y[1], &t.age_ms);
+    if (n != 11) {
+        err = resp.empty() ? "empty reply from daemon" : resp;
+        while (!err.empty() && (err.back() == '\n' || err.back() == '\r')) err.pop_back();
+        return false;
+    }
+    return true;
+}
+
+volatile std::sig_atomic_t g_touch_stop = 0;
+void touch_on_signal(int) { g_touch_stop = 1; }
+
+int cmd_touch(int argc, char** argv) {
+    bool watch = false;
+    for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--watch") == 0 || std::strcmp(argv[i], "-w") == 0) watch = true;
+        else { std::fprintf(stderr, "Usage: bpds touch [--watch]\n"); return 1; }
+    }
+    TouchSample t;
+    std::string err;
+    if (!watch) {
+        if (!fetch_touch(t, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        if (!t.have) { std::puts("No touchpad data yet (touch the pad, or check 'bpds status')."); return 0; }
+        for (int f = 0; f < 2; ++f) {
+            if (t.d[f]) std::printf("finger %d: down  id=%u  x=%u  y=%u\n", f + 1, t.id[f], t.x[f], t.y[f]);
+            else        std::printf("finger %d: up\n", f + 1);
+        }
+        std::printf("click: %s%s\n", t.click ? "pressed" : "released", t.age_ms > 1000 ? "   (stale: no recent reports)" : "");
+        return 0;
+    }
+
+    constexpr int kCols = 64, kRows = 16;
+    std::signal(SIGINT, touch_on_signal);
+    std::signal(SIGTERM, touch_on_signal);
+    std::printf("\x1b[2J\x1b[?25l");  // clear screen, hide cursor
+    while (!g_touch_stop) {
+        if (!fetch_touch(t, err)) {
+            std::printf("\x1b[?25h\n%s\n", err.c_str());
+            return 1;
+        }
+        std::string frame = "\x1b[H";
+        frame += "bpds touch --watch   (Ctrl-C to quit)\x1b[K\n";
+        char hdr[160];
+        std::string l1 = t.d[0] ? "(" + std::to_string(t.x[0]) + "," + std::to_string(t.y[0]) + ")" : "up";
+        std::string l2 = t.d[1] ? "(" + std::to_string(t.x[1]) + "," + std::to_string(t.y[1]) + ")" : "up";
+        std::snprintf(hdr, sizeof(hdr), "click: %-8s  f1: %-14s  f2: %-14s%s\x1b[K\n", t.click ? "PRESSED" : "-",
+                      l1.c_str(), l2.c_str(), t.age_ms > 1000 ? "  [stale]" : "");
+        frame += hdr;
+        std::vector<std::string> grid(kRows, std::string(kCols, ' '));
+        for (int f = 0; f < 2; ++f) {
+            if (!t.d[f]) continue;
+            int cx = std::min<int>(kCols - 1, static_cast<int>(t.x[f] * kCols / 1920u));
+            int cy = std::min<int>(kRows - 1, static_cast<int>(t.y[f] * kRows / 1080u));
+            grid[cy][cx] = static_cast<char>('1' + f);
+        }
+        frame += "+" + std::string(kCols, '-') + "+\x1b[K\n";
+        for (const auto& row : grid) frame += "|" + row + "|\x1b[K\n";
+        frame += "+" + std::string(kCols, '-') + "+\x1b[K\n";
+        std::fputs(frame.c_str(), stdout);
+        std::fflush(stdout);
+        usleep(33000);
+    }
+    std::printf("\x1b[?25h\n");
+    return 0;
 }
 
 } // namespace
@@ -445,6 +527,9 @@ int main(int argc, char** argv) {
     }
     if (cmd == "log") {
         return cmd_log_local(argc, argv);
+    }
+    if (cmd == "touch") {
+        return cmd_touch(argc, argv);
     }
 
     // Forward remaining commands to running daemon via Unix control socket

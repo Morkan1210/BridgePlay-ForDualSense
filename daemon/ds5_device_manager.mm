@@ -6,6 +6,7 @@
 #import <IOKit/hid/IOHIDManager.h>
 
 #include "daemon/daemon_state.hpp"
+#include <chrono>
 #include "daemon/logger.hpp"
 
 #include <algorithm>
@@ -65,6 +66,28 @@ void on_input_report(void* context, IOReturn result, void* /*sender*/,
     if (result != kIOReturnSuccess || !report || reportLength < 56) return;
     auto* ctx = reinterpret_cast<DaemonContext*>(context);
     if (!ctx) return;
+
+    Ds5TouchState touch = ds5_parse_touch(report, static_cast<size_t>(reportLength));
+    if (touch.valid) {
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lk(ctx->touch_mutex);
+            for (int f = 0; f < 2; ++f) {
+                if (ctx->touch.finger[f].down != touch.finger[f].down) changed = true;
+            }
+            if (ctx->touch.click != touch.click) changed = true;
+            ctx->touch = touch;
+            ctx->touch_updated_ms = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+        }
+        if (changed) {
+            BPDS_LOG(BPDS_LOG_HID, "Touchpad: f1=%d(%u,%u) f2=%d(%u,%u) click=%d",
+                     touch.finger[0].down ? 1 : 0, touch.finger[0].x, touch.finger[0].y,
+                     touch.finger[1].down ? 1 : 0, touch.finger[1].x, touch.finger[1].y,
+                     touch.click ? 1 : 0);
+        }
+    }
 
     Ds5InputParsed parsed = ds5_parse_input_report(report, static_cast<size_t>(reportLength));
     if (!parsed.valid) return;

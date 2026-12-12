@@ -592,6 +592,54 @@ static inline Ds5InputParsed ds5_parse_input_report(const uint8_t* report, size_
     return out;
 }
 
+// Touchpad: two tracked fingers plus the pad click, from a USB 0x01 (64B) or BT 0x31 (78B) input report.
+// Layout verified on hardware (USB offsets; BT 0x31 payload is shifted +1 like the battery bytes):
+//   [10] buttons2: bit 1 (0x02) = touchpad click
+//   [33..36] finger 1, [37..40] finger 2, each: byte0 = id (bits 0..6), bit 7 set = NOT touching;
+//            byte1 = X low 8; byte2 = X high 4 (bits 0..3) | Y low 4 (bits 4..7); byte3 = Y high 8
+#define DS5_TOUCH_MAX_X 1919u
+#define DS5_TOUCH_MAX_Y 1079u
+
+typedef struct Ds5TouchFinger {
+    bool     down;
+    uint8_t  id;   // increments each time the finger is lifted and placed again (0..127)
+    uint16_t x;    // 0..DS5_TOUCH_MAX_X
+    uint16_t y;    // 0..DS5_TOUCH_MAX_Y
+} Ds5TouchFinger;
+
+typedef struct Ds5TouchState {
+    bool           valid;
+    bool           click;
+    Ds5TouchFinger finger[2];
+} Ds5TouchState;
+
+static inline Ds5TouchState ds5_parse_touch(const uint8_t* report, size_t len) {
+    Ds5TouchState out;
+    memset(&out, 0, sizeof(out));
+    if (!report || len == 0) return out;
+
+    const uint8_t* p = NULL;
+    if (report[0] == 0x01u && len >= 64u) {
+        p = report;
+    } else if (report[0] == 0x31u && len >= 78u) {
+        p = report + 1;
+    } else {
+        return out;
+    }
+
+    out.valid = true;
+    out.click = (p[10] & 0x02u) != 0;
+    for (int f = 0; f < 2; ++f) {
+        const uint8_t* t = p + 33 + f * 4;
+        if (t[0] & 0x80u) continue; // not touching
+        out.finger[f].down = true;
+        out.finger[f].id = (uint8_t)(t[0] & 0x7Fu);
+        out.finger[f].x = (uint16_t)(t[1] | ((t[2] & 0x0Fu) << 8));
+        out.finger[f].y = (uint16_t)((t[2] >> 4) | ((uint16_t)t[3] << 4));
+    }
+    return out;
+}
+
 #ifdef __cplusplus
 }
 #endif
