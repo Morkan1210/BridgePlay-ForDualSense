@@ -189,6 +189,9 @@ public:
     void apply_audio_ctrl(uint8_t path, uint8_t spk_vol, uint8_t hp_vol, uint8_t hap_vol);
     void refresh_active_transport();
     void run_trigger_test();
+    // Push lightbar / player LED / mic LED state to the active controller.
+    // `which` is a mask of DS5_LED_* groups. Returns false if no controller is attached.
+    bool set_leds(uint8_t which, const uint8_t rgb[3], uint8_t player_mask, uint8_t mic_led);
 
 private:
     DeviceManager() = default;

@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 
 #include "daemon/daemon_state.hpp"
+#include "daemon/led_parse.hpp"
 #include "daemon/logger.hpp"
 
 #include <arpa/inet.h>
@@ -15,6 +16,8 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
+#include <chrono>
 
 namespace bpds {
 
@@ -247,6 +250,65 @@ std::string handle_ctrl_command(DaemonContext* ctx, const std::string& raw_cmd) 
         }).detach();
         return "Playing left->right 3 kHz HD haptics sweep (1.5s) on " +
                std::string(transport_name(ctx->active_transport.load())) + "...\n";
+    }
+    if (cmd == "lightbar" || cmd == "player-leds" || cmd == "mic-led") {
+        std::vector<std::string> args;
+        for (std::string a; iss >> a;) args.push_back(a);
+        if (ctx->active_transport.load() == BPDS_TRANSPORT_NONE) {
+            return "No DualSense connected.\n";
+        }
+        uint8_t rgb[3]{0, 0, 0};
+        uint8_t player = 0, mic = 0;
+        uint8_t which = 0;
+        if (cmd == "lightbar") {
+            if (!parse_lightbar_color(args, rgb)) {
+                return "Usage: bpds lightbar <r> <g> <b> | #rrggbb | off | red|green|blue|white|yellow|cyan|magenta|orange|purple|pink\n";
+            }
+            which = DS5_LED_LIGHTBAR;
+        } else if (cmd == "player-leds") {
+            if (!parse_player_leds(args, player)) {
+                return "Usage: bpds player-leds <0-5|off> | mask <0-31>\n";
+            }
+            which = DS5_LED_PLAYER;
+        } else {
+            if (!parse_mic_led(args, mic)) {
+                return "Usage: bpds mic-led <off|on|pulse>\n";
+            }
+            which = DS5_LED_MIC;
+        }
+        if (!DeviceManager::instance().set_leds(which, rgb, player, mic)) {
+            return "Failed to send LED report to the controller.\n";
+        }
+        if (cmd == "lightbar") {
+            return "Lightbar set to RGB(" + std::to_string(rgb[0]) + ", " + std::to_string(rgb[1]) + ", " +
+                   std::to_string(rgb[2]) + ").\n";
+        }
+        if (cmd == "player-leds") return "Player LEDs set (mask " + std::to_string(player) + ").\n";
+        return "Mic LED set.\n";
+    }
+    if (cmd == "test-leds") {
+        if (ctx->active_transport.load() == BPDS_TRANSPORT_NONE) {
+            return "No DualSense connected.\n";
+        }
+        std::thread([]() {
+            auto& dm = DeviceManager::instance();
+            static const uint8_t kColors[][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 255}};
+            static const uint8_t kPlayers[] = {0x04, 0x0A, 0x15, 0x1B, 0x1F};
+            const uint8_t none[3]{0, 0, 0};
+            dm.set_leds(DS5_LED_MIC, none, 0, DS5_MIC_LED_PULSE);
+            for (const auto& c : kColors) {
+                dm.set_leds(DS5_LED_LIGHTBAR, c, 0, 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(700));
+            }
+            for (uint8_t m : kPlayers) {
+                dm.set_leds(DS5_LED_PLAYER, none, m, 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            }
+            // Leave a neutral state: blue lightbar, player 1, mic LED off.
+            static const uint8_t kBlue[3] = {0, 0, 255};
+            dm.set_leds(DS5_LED_LIGHTBAR | DS5_LED_PLAYER | DS5_LED_MIC, kBlue, 0x04, DS5_MIC_LED_OFF);
+        }).detach();
+        return "Running LED test (mic LED pulse, lightbar R/G/B/W, player LEDs 1-5); ends on blue + player 1...\n";
     }
     if (cmd == "test-triggers") {
         if (ctx->active_transport.load() == BPDS_TRANSPORT_NONE) {

@@ -190,6 +190,43 @@ static inline void ds5_apply_audio_preamp_47(
     sony47[38] |= 0x04u; // modern haptics/rumble control bit
 }
 
+// LED output groups for ds5_apply_leds_47()
+#define DS5_LED_LIGHTBAR 0x01u
+#define DS5_LED_PLAYER   0x02u
+#define DS5_LED_MIC      0x04u
+
+// Mic-mute button LED states (sony47[8])
+#define DS5_MIC_LED_OFF   0u
+#define DS5_MIC_LED_ON    1u
+#define DS5_MIC_LED_PULSE 2u
+
+// Set lightbar RGB, player LEDs (5-bit mask, bit0 = leftmost) and/or the mic-mute LED on a
+// normalized sony47 payload. Only the groups named in `which` get their valid flags set, so
+// other controller state (audio, triggers, other LEDs) is left untouched.
+static inline void ds5_apply_leds_47(
+    uint8_t sony47[47],
+    uint8_t which,
+    const uint8_t rgb[3],
+    uint8_t player_mask,
+    uint8_t mic_led)
+{
+    if (!sony47) return;
+    if ((which & DS5_LED_LIGHTBAR) && rgb) {
+        sony47[1] |= 0x04u;          // lightbar RGB valid
+        sony47[44] = rgb[0];
+        sony47[45] = rgb[1];
+        sony47[46] = rgb[2];
+    }
+    if (which & DS5_LED_PLAYER) {
+        sony47[1] |= 0x10u;          // player LEDs valid
+        sony47[43] = (uint8_t)(player_mask & 0x1Fu);
+    }
+    if (which & DS5_LED_MIC) {
+        sony47[1] |= 0x01u;          // mic LED valid
+        sony47[8] = (mic_led <= DS5_MIC_LED_PULSE) ? mic_led : DS5_MIC_LED_OFF;
+    }
+}
+
 // Build 48-byte USB Output Report 0x02 from normalized sony47
 static inline void ds5_build_usb_02(uint8_t out48[DS5_USB_REPORT_SIZE], const uint8_t sony47[47]) {
     memset(out48, 0, DS5_USB_REPORT_SIZE);
