@@ -70,6 +70,8 @@ cd BridgePlay-ForDualSense
 ```
 *(Symlinks `bpds` into `~/bin/bpds` and `/usr/local/bin/bpds` if writable, and starts the `com.bridgeplay.dualsense` LaunchAgent.)*
 
+**Upgrading:** after pulling new code, run `./build.sh` and then `./build/macos/bpds install-daemon` again. It is safe to re-run: it checks the new daemon binary exists, stops the old daemon and waits for it to exit, starts the new one, and prints `Upgraded daemon (PID old -> new)` once the new process answers. Your `config.json` (including saved profiles) is not touched. `bpds status` shows a `Build:` line so you can see which build is running.
+
 ### 3. Install into a Game
 - **Bridgeplay / Steam AppID**:
   ```bash
@@ -99,7 +101,7 @@ bpds config bt_speaker_mode auto           # Alternative: route BT controller sp
 bpds config speaker_output_device "AirPods" # Dedicated CoreAudio device for auto/mac_audio mode (or "default")
 bpds config usb_audio_mode direct          # Zero-hop USB 4ch passthrough ("direct" or "daemon")
 bpds audio-devices                         # List available macOS CoreAudio output devices
-bpds probe-active                          # Live in-game Active-Mode 0x32/33/34/36/39 throughput benchmark
+bpds probe-active                          # Live in-game Active-Mode 0x32/33/34/36/39 throughput benchmark (about 20-30 s; each stage is capped at 2.5 s)
 bpds probe-opus                            # Isolated 0x32 24 kbps Opus codec listening probe
 bpds test-speaker / test-haptics / test-triggers
 bpds log on [--cat all|usb,bt,audio,hid,triggers,wasapi,scepad,ipc]
@@ -107,6 +109,20 @@ bpds log off                               # Detailed daily logging (OFF by defa
 ```
 
 ---
+
+## Menu-bar app (optional)
+
+A small SwiftUI menu-bar app shows the controller, transport, battery and current haptics/trigger settings, and offers the `test-*` actions. If your daemon has `bpds profile` support it also lists profiles for one-click switching. It only talks to the running daemon over its control socket, so it needs nothing beyond the Xcode Command Line Tools.
+
+```bash
+./app/build-app.sh                       # builds build/app/BridgePlayMenu.app and runs its parser tests
+open build/app/BridgePlayMenu.app
+build/app/BridgePlayMenu.app/Contents/MacOS/BridgePlayMenu --dump-status   # headless check
+```
+
+The app is ad-hoc signed and unnotarized, so build it locally rather than downloading it. It hides the Dock icon (`LSUIElement`); quit it from its own menu.
+
+**Start at Login:** run `./app/build-app.sh --install` to copy the app to `~/Applications/BridgePlay Menu.app` (a stable location; the build folder is wiped on every rebuild), then tick **Start at Login** in its menu. macOS lists it under System Settings > Login Items, where you can also turn it off, and may ask you to approve it once. Re-running `--install` after a rebuild keeps the setting. `BridgePlayMenu --login-item status|enable|disable` does the same from a terminal.
 
 ## Clean Uninstall
 
