@@ -350,4 +350,17 @@ void DeviceManager::run_trigger_test() {
     }
 }
 
+bool DeviceManager::set_leds(uint8_t which, const uint8_t rgb[3], uint8_t player_mask, uint8_t mic_led) {
+    uint8_t tr = ctx_ ? ctx_->active_transport.load(std::memory_order_acquire) : BPDS_TRANSPORT_NONE;
+    uint8_t sony47[47]{};
+    ds5_apply_leds_47(sony47, which, rgb, player_mask, mic_led);
+    if (tr == BPDS_TRANSPORT_USB) {
+        return UsbHidTransport::instance().send_common47(sony47, true);
+    }
+    if (tr == BPDS_TRANSPORT_BT_L2CAP || tr == BPDS_TRANSPORT_BT_HID) {
+        return BtTransport::instance().send_common47(sony47, true);
+    }
+    return false;
+}
+
 } // namespace bpds
