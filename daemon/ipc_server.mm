@@ -97,6 +97,17 @@ std::string build_status_text(DaemonContext* ctx) {
     return oss.str();
 }
 
+// In USB "direct" mode the daemon's CoreAudio path is bypassed (Wine games write
+// straight to the controller), so the injected test tone never reaches the device.
+std::string direct_usb_test_warning(DaemonContext* ctx) {
+    if (ctx->active_transport.load() == BPDS_TRANSPORT_USB &&
+        ctx->snapshot_config().usb_audio_mode == UsbAudioMode::Direct) {
+        return "Warning: usb_audio_mode is 'direct', so this test will not reach the controller.\n"
+               "  Run: bpds config usb_audio_mode daemon   (restore with: bpds config usb_audio_mode direct)\n";
+    }
+    return "";
+}
+
 std::string handle_ctrl_command(DaemonContext* ctx, const std::string& raw_cmd) {
     std::istringstream iss(raw_cmd);
     std::string cmd;
@@ -235,7 +246,8 @@ std::string handle_ctrl_command(DaemonContext* ctx, const std::string& raw_cmd) 
         std::thread([freq, sec]() {
             AudioEngine::instance().inject_test_tone(freq, sec, 0.50f, false);
         }).detach();
-        return "Playing speaker test tone (" + std::to_string(static_cast<int>(freq)) + " Hz, " +
+        return direct_usb_test_warning(ctx) +
+               "Playing speaker test tone (" + std::to_string(static_cast<int>(freq)) + " Hz, " +
                std::to_string(sec) + "s) on " + transport_name(ctx->active_transport.load()) + "...\n";
     }
     if (cmd == "test-haptics") {
@@ -245,7 +257,8 @@ std::string handle_ctrl_command(DaemonContext* ctx, const std::string& raw_cmd) 
         std::thread([]() {
             AudioEngine::instance().inject_test_tone(80.0f, 1.5f, 0.75f, true);
         }).detach();
-        return "Playing left->right 3 kHz HD haptics sweep (1.5s) on " +
+        return direct_usb_test_warning(ctx) +
+               "Playing left->right 3 kHz HD haptics sweep (1.5s) on " +
                std::string(transport_name(ctx->active_transport.load())) + "...\n";
     }
     if (cmd == "test-triggers") {
