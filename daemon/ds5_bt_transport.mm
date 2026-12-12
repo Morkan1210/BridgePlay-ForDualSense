@@ -1199,6 +1199,11 @@ std::string BtTransport::probe_bt_diagnostics() {
     return oss.str();
 }
 
+// The live active-mode sweep runs several report formats back to back and was
+// measured at ~50 s on real hardware; the old 35 s wait reported a timeout even
+// though the probe completed. Leave generous headroom.
+static constexpr std::chrono::seconds kProbeActiveTimeout{90};
+
 std::string BtTransport::probe_active_bt_formats() {
     if (!attached_.load(std::memory_order_acquire)) {
         return "No Bluetooth DualSense currently attached.\n";
@@ -1210,7 +1215,7 @@ std::string BtTransport::probe_active_bt_formats() {
         g_bt.probe_req.store(1, std::memory_order_release);
     }
     std::unique_lock<std::mutex> lk(g_bt.probe_mu);
-    bool ok = g_bt.probe_cv.wait_for(lk, std::chrono::seconds(35), []() { return g_bt.probe_done; });
+    bool ok = g_bt.probe_cv.wait_for(lk, kProbeActiveTimeout, []() { return g_bt.probe_done; });
     if (!ok) {
         g_bt.probe_req.store(0, std::memory_order_release);
         return "Timed out waiting for live active-mode BT format benchmark.\n";
