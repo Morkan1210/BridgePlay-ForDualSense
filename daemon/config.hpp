@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <string>
 
 #include "protocol/bpds_ipc.h"
@@ -40,11 +41,23 @@ struct Config {
     uint32_t        debug_categories  = BPDS_LOG_ALL;
 };
 
+// A named snapshot of the settings that shape feel and loudness. Stored in config.json under "profiles".
+// Kept out of Config on purpose: Config is copied on the audio hot path.
+struct Profile {
+    uint8_t speaker_volume    = 100;
+    uint8_t speaker_preamp    = 4;
+    float   haptics_gain      = 1.0f;
+    uint8_t trigger_reduction = 0;
+};
+
 struct ConfigManager {
     static std::string config_dir();
     static std::string config_path();
     static Config load_or_create();
     static bool save(const Config& cfg);
+    // User profiles in config.json ("profiles"); save() preserves them when it rewrites the file.
+    static std::map<std::string, Profile> load_profiles();
+    static bool save_profiles(const std::map<std::string, Profile>& profiles);
     static uint32_t parse_categories(const std::string& spec);
     static std::string format_categories(uint32_t mask);
     static const char* usb_audio_mode_str(UsbAudioMode m);

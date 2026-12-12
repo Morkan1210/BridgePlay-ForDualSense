@@ -389,6 +389,7 @@ void print_usage() {
         "  bpds test-speaker [--freq 440 --sec 1.5]     Play continuous speaker test tone (verifies preamp)\n"
         "  bpds test-haptics                            Run left->right 3 kHz HD haptics sweep\n"
         "  bpds test-triggers                           Run 3-stage adaptive trigger test on L2/R2\n"
+        "  bpds profile [list|show|save|apply|delete] <name>  Haptics/trigger/speaker profiles (built-ins: default, subtle, strong, ...)\n"
         "  bpds config [key value]                      Inspect or live-update config.json\n"
         "  bpds audio-devices                           List macOS CoreAudio output devices (for speaker_output_device)\n"
         "  bpds reload                                  Hot-reload config.json into running daemon\n"

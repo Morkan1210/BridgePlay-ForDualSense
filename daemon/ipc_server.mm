@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 
 #include "daemon/daemon_state.hpp"
+#include "daemon/profile.hpp"
 #include "daemon/logger.hpp"
 
 #include <arpa/inet.h>
@@ -10,11 +11,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <map>
 #include <cstring>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace bpds {
 
@@ -247,6 +251,68 @@ std::string handle_ctrl_command(DaemonContext* ctx, const std::string& raw_cmd) 
         }).detach();
         return "Playing left->right 3 kHz HD haptics sweep (1.5s) on " +
                std::string(transport_name(ctx->active_transport.load())) + "...\n";
+    }
+    if (cmd == "profile") {
+        std::vector<std::string> args;
+        for (std::string a; iss >> a;) args.push_back(a);
+        ProfileCmd pc;
+        if (!parse_profile_cmd(args, pc)) {
+            return "Usage: bpds profile [list] | show <name> | save <name> | apply <name> | delete <name>\n"
+                   "Names: 1-32 chars of a-z, 0-9, '-' and '_'.\n";
+        }
+        std::map<std::string, Profile> user = ConfigManager::load_profiles();
+        Profile found;
+
+        if (pc.action == ProfileAction::List) {
+            Profile current = profile_from_config(ctx->snapshot_config());
+            auto same = [&](const Profile& p) {
+                return p.speaker_volume == current.speaker_volume && p.speaker_preamp == current.speaker_preamp &&
+                       p.trigger_reduction == current.trigger_reduction &&
+                       std::abs(p.haptics_gain - current.haptics_gain) < 0.005f;
+            };
+            std::ostringstream o;
+            o << "Built-in profiles:\n";
+            for (const auto& b : builtin_profiles()) {
+                o << "  " << b.name << (same(b.values) ? "  (current)" : "") << "  - " << b.description << "\n";
+            }
+            o << "Your profiles:\n";
+            if (user.empty()) o << "  (none; create one with: bpds profile save <name>)\n";
+            for (const auto& kv : user) {
+                o << "  " << kv.first << (same(kv.second) ? "  (current)" : "") << "  - " << format_profile(kv.second) << "\n";
+            }
+            o << "Current: " << format_profile(current) << "\n";
+            return o.str();
+        }
+        if (pc.action == ProfileAction::Show) {
+            if (!find_profile(pc.name, user, found)) return "No profile named '" + pc.name + "'.\n";
+            return pc.name + ": " + format_profile(found) + (is_builtin_profile(pc.name) ? "  (built-in)" : "") + "\n";
+        }
+        if (pc.action == ProfileAction::Save) {
+            if (is_builtin_profile(pc.name)) return "'" + pc.name + "' is a built-in profile and cannot be overwritten.\n";
+            Profile snap = profile_from_config(ctx->snapshot_config());
+            bool existed = user.count(pc.name) != 0;
+            user[pc.name] = snap;
+            if (!ConfigManager::save_profiles(user)) return "Failed to write the config file.\n";
+            return std::string(existed ? "Updated" : "Saved") + " profile '" + pc.name + "': " + format_profile(snap) + "\n";
+        }
+        if (pc.action == ProfileAction::Delete) {
+            if (is_builtin_profile(pc.name)) return "'" + pc.name + "' is a built-in profile and cannot be deleted.\n";
+            if (!user.erase(pc.name)) return "No profile named '" + pc.name + "'.\n";
+            if (!ConfigManager::save_profiles(user)) return "Failed to write the config file.\n";
+            return "Deleted profile '" + pc.name + "'.\n";
+        }
+        // Apply
+        if (!find_profile(pc.name, user, found)) return "No profile named '" + pc.name + "'. Try: bpds profile list\n";
+        Config next;
+        {
+            std::lock_guard<std::mutex> lk(ctx->cfg_mutex);
+            apply_profile(ctx->cfg, found);
+            next = ctx->cfg;
+        }
+        ConfigManager::save(next);
+        if (UsbHidTransport::instance().is_attached()) UsbHidTransport::instance().send_audio_init();
+        if (BtTransport::instance().is_attached()) BtTransport::instance().send_audio_init();
+        return "Applied profile '" + pc.name + "': " + format_profile(found) + "\n";
     }
     if (cmd == "test-triggers") {
         if (ctx->active_transport.load() == BPDS_TRANSPORT_NONE) {
