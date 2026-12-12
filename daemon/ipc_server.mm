@@ -57,6 +57,7 @@ std::string build_status_text(DaemonContext* ctx) {
 
     std::ostringstream oss;
     oss << "BridgePlay-ForDualSense Daemon (PID " << getpid() << ")\n"
+        << "  Build:           " << __DATE__ << " " << __TIME__ << "\n"
         << "  Controller:      " << (tr == BPDS_TRANSPORT_NONE ? "Disconnected" : (ctx->is_edge.load() ? "DualSense Edge" : "DualSense")) << "\n"
         << "  Transport:       " << transport_name(tr)
         << (tr == BPDS_TRANSPORT_USB

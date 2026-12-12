@@ -9,8 +9,10 @@ final class AppModel: ObservableObject {
     @Published var profiles: [ProfileEntry] = []
     @Published var profilesSupported = false
     @Published var message: String?
+    @Published var loginState: LoginItemState = .notRegistered
 
     private let client = DaemonClient()
+    private let loginItem: LoginItemControlling = SystemLoginItem()
     private var pollTask: Task<Void, Never>?
     private var messageTask: Task<Void, Never>?
     private var profilesProbed = false
@@ -26,6 +28,7 @@ final class AppModel: ObservableObject {
     }
 
     func refresh() async {
+        loginState = loginItem.state
         let client = self.client
         let probe = !profilesProbed || profilesSupported
         let result = await Task.detached(priority: .utility) { () -> (String?, String?) in
@@ -71,6 +74,15 @@ final class AppModel: ObservableObject {
     }
 
     func applyProfile(_ name: String) { run("profile apply \(name)") }
+
+    func setStartAtLogin(_ on: Bool) {
+        do {
+            try loginItem.setEnabled(on)
+        } catch {
+            show("Could not change Start at Login: \(error.localizedDescription)")
+        }
+        loginState = loginItem.state
+    }
 
     private func show(_ reply: String) {
         let lines = reply.split(separator: "\n").prefix(2).map(String.init)

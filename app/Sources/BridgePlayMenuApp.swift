@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 @MainActor let sharedModel = AppModel()
@@ -12,6 +13,9 @@ struct BridgePlayMenuApp: App {
         if CommandLine.arguments.contains("--dump-status") {
             Self.dumpStatusAndExit()
         }
+        if let i = CommandLine.arguments.firstIndex(of: "--login-item") {
+            Self.loginItemCommandAndExit(CommandLine.arguments.dropFirst(i + 1).first ?? "status")
+        }
         Task { @MainActor in sharedModel.start() }
     }
 
@@ -22,6 +26,26 @@ struct BridgePlayMenuApp: App {
             MenuLabel(model: model)
         }
         .menuBarExtraStyle(.menu)
+    }
+
+    /// `BridgePlayMenu --login-item status|enable|disable` for headless checks.
+    private static func loginItemCommandAndExit(_ action: String) -> Never {
+        let item = SystemLoginItem()
+        do {
+            switch action {
+            case "enable": try item.setEnabled(true)
+            case "disable": try item.setEnabled(false)
+            case "status": break
+            default:
+                print("usage: --login-item status|enable|disable")
+                exit(2)
+            }
+        } catch {
+            print("error: \(error.localizedDescription)")
+            exit(1)
+        }
+        print("login item: \(LoginItemText.describe(item.state))")
+        exit(0)
     }
 
     private static func dumpStatusAndExit() -> Never {
@@ -107,6 +131,12 @@ struct MenuContent: View {
         }
 
         Divider()
+        Toggle("Start at Login", isOn: Binding(
+            get: { LoginItemText.toggleIsOn(model.loginState) },
+            set: { model.setStartAtLogin($0) }))
+        if model.loginState == .requiresApproval {
+            Button("Approve in System Settings…") { SMAppService.openSystemSettingsLoginItems() }
+        }
         Button("Open Log Folder") {
             let url = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Logs/BridgePlay-ForDualSense")

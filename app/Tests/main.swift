@@ -83,6 +83,15 @@ let none = StatusParser.parseProfiles(noUserProfiles)
 check(none.map(\.name) == ["default"] && none[0].isCurrent, "no user profiles, placeholder skipped")
 check(StatusParser.parseProfiles("Unknown command: profile\n").isEmpty, "unknown yields empty")
 
+check(LoginItemText.toggleIsOn(.enabled), "enabled is on")
+check(LoginItemText.toggleIsOn(.requiresApproval), "pending approval shows on")
+check(!LoginItemText.toggleIsOn(.notRegistered), "not registered is off")
+check(!LoginItemText.toggleIsOn(.unavailable), "unavailable is off")
+check(LoginItemText.describe(.enabled) == "enabled", "describe enabled")
+check(LoginItemText.describe(.notRegistered) == "disabled", "describe disabled")
+check(LoginItemText.describe(.requiresApproval).contains("System Settings"), "describe approval")
+check(LoginItemText.describe(.unavailable).contains("--install"), "describe unavailable hints at --install")
+
 // Client against a missing socket reports notRunning (path is fixed; only meaningful when daemon is down,
 // so just verify it either connects or throws the expected error type).
 do { _ = try DaemonClient().send("status") } catch DaemonError.notRunning { } catch { check(false, "unexpected error \(error)") }

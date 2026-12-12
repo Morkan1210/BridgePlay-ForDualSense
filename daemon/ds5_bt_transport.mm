@@ -265,8 +265,14 @@ std::string run_live_active_probe(DaemonContext* ctx,
 
         auto t0 = clock::now();
         auto next_tick = t0;
+        // Bound each stage by wall clock. On slow links each write takes longer than the tick period,
+        // so a fixed tick count made a "2.5 s" stage run for 3.5-5 s (~50 s for the whole sweep).
+        const auto stage_deadline = t0 + std::chrono::milliseconds(2500);
+        int sent = 0;
 
         for (int tk = 0; tk < ticks; ++tk) {
+            if (clock::now() >= stage_deadline) break;
+            ++sent;
             Config cfg = ctx->snapshot_config();
             const float spk_gain = std::clamp((static_cast<float>(cfg.speaker_volume) / 100.0f) * 0.88f, 0.0f, 1.0f);
             const bool headset = ctx->headset_plugged.load(std::memory_order_relaxed);
@@ -426,7 +432,7 @@ std::string run_live_active_probe(DaemonContext* ctx,
         char line[256];
         std::snprintf(line, sizeof(line),
                       "  %-37s | ok=%3d/%3d err=%d drop=%d | %5.1f/%5.1f Hz (%5.2f KB/s) | lat avg=%5.2f p95=%5.2f max=%5.2f ms\n",
-                      st.label, ok_v, ticks, err_v, busy_drops, hz, target_hz, kbps, avg_ms, p95_ms, max_ms);
+                      st.label, ok_v, sent, err_v, busy_drops, hz, target_hz, kbps, avg_ms, p95_ms, max_ms);
         oss << line;
         BPDS_LOG(BPDS_LOG_BT, "ACTIVE-PROBE: %s", line);
         std::this_thread::sleep_for(std::chrono::milliseconds(150));

@@ -1,10 +1,12 @@
 #import <Foundation/Foundation.h>
 
+#include "daemon/launchagent_plist.hpp"
 #include "protocol/bpds_ipc.h"
 
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -234,15 +236,45 @@ bool uninstall_from_game_dir(const std::string& target_dir, const std::string& o
     }
 }
 
+// Runs a shell command, capturing combined stdout+stderr. Returns the exit status.
+int run_capture(const std::string& cmd, std::string& out) {
+    out.clear();
+    FILE* f = popen((cmd + " 2>&1").c_str(), "r");
+    if (!f) return -1;
+    char buf[512];
+    while (std::fgets(buf, sizeof(buf), f)) out += buf;
+    int rc = pclose(f);
+    return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+}
+
+bool daemon_service_loaded(const std::string& uid) {
+    std::string ignored;
+    return run_capture("launchctl print gui/" + uid + "/com.bridgeplay.dualsense", ignored) == 0;
+}
+
+int current_daemon_pid() {
+    std::string resp;
+    if (!send_daemon_cmd("status", resp)) return 0;
+    return bpds::parse_daemon_pid(resp);
+}
+
+// Installs or upgrades the LaunchAgent. Safe to re-run: it stops the old daemon, waits for it to be
+// gone, starts the new binary and confirms the new process answers on the control socket.
 int cmd_install_daemon(const std::string& root) {
     @autoreleasepool {
+        const std::string daemon_path = root + "/build/macos/bpds-daemon";
+        const std::string cli_src = root + "/build/macos/bpds";
+        if (access(daemon_path.c_str(), X_OK) != 0) {
+            std::fprintf(stderr, "Error: %s not found or not executable.\nRun ./build.sh first.\n", daemon_path.c_str());
+            return 1;
+        }
+
         NSFileManager* fm = [NSFileManager defaultManager];
         std::string bin_dir = home_dir() + "/bin";
         [fm createDirectoryAtPath:[NSString stringWithUTF8String:bin_dir.c_str()]
             withIntermediateDirectories:YES attributes:nil error:nil];
 
         // Symlink CLI into ~/bin/bpds (and /usr/local/bin/bpds if writable)
-        std::string cli_src = root + "/build/macos/bpds";
         std::string cli_dst = bin_dir + "/bpds";
         unlink(cli_dst.c_str());
         symlink(cli_src.c_str(), cli_dst.c_str());
@@ -251,35 +283,77 @@ int cmd_install_daemon(const std::string& root) {
             symlink(cli_src.c_str(), "/usr/local/bin/bpds");
         }
 
-        // Install LaunchAgent plist
+        const int old_pid = current_daemon_pid();
+
+        // Write the LaunchAgent plist atomically so a crash cannot leave a half-written file.
         std::string agents_dir = home_dir() + "/Library/LaunchAgents";
         [fm createDirectoryAtPath:[NSString stringWithUTF8String:agents_dir.c_str()]
             withIntermediateDirectories:YES attributes:nil error:nil];
-        std::string plist_dst = agents_dir + "/com.bridgeplay.dualsense.plist";
-
-        std::ofstream out(plist_dst, std::ios::trunc);
-        out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-            << "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-            << "<plist version=\"1.0\">\n<dict>\n"
-            << "  <key>Label</key><string>com.bridgeplay.dualsense</string>\n"
-            << "  <key>ProgramArguments</key>\n"
-            << "  <array><string>" << root << "/build/macos/bpds-daemon</string></array>\n"
-            << "  <key>ProcessType</key><string>Interactive</string>\n"
-            << "  <key>RunAtLoad</key><true/>\n"
-            << "  <key>KeepAlive</key><true/>\n"
-            << "  <key>StandardErrorPath</key><string>/tmp/bpds-daemon-stderr.log</string>\n"
-            << "</dict>\n</plist>\n";
-        out.close();
-
-        std::string uid = std::to_string(getuid());
-        std::string cmd = "launchctl bootout gui/" + uid + "/com.bridgeplay.dualsense 2>/dev/null || true; "
-                          "launchctl bootstrap gui/" + uid + " \"" + plist_dst + "\" && "
-                          "launchctl kickstart -k gui/" + uid + "/com.bridgeplay.dualsense";
-        int rc = std::system(cmd.c_str());
-        if (rc == 0) {
-            std::printf("Installed & started LaunchAgent com.bridgeplay.dualsense (CLI symlinked at %s)\n", cli_dst.c_str());
+        const std::string plist_dst = agents_dir + "/com.bridgeplay.dualsense.plist";
+        const std::string plist_tmp = plist_dst + ".tmp";
+        {
+            std::ofstream out(plist_tmp, std::ios::trunc);
+            out << bpds::render_launchagent_plist(daemon_path);
+            out.close();
+            if (!out) {
+                std::fprintf(stderr, "Error: could not write %s\n", plist_tmp.c_str());
+                return 1;
+            }
         }
-        return rc == 0 ? 0 : 1;
+        if (std::rename(plist_tmp.c_str(), plist_dst.c_str()) != 0) {
+            std::fprintf(stderr, "Error: could not install %s\n", plist_dst.c_str());
+            unlink(plist_tmp.c_str());
+            return 1;
+        }
+
+        const std::string uid = std::to_string(getuid());
+        const std::string label = "gui/" + uid + "/com.bridgeplay.dualsense";
+        std::string outp;
+
+        // bootout is asynchronous: wait until the old service is really gone before bootstrapping.
+        if (daemon_service_loaded(uid)) {
+            run_capture("launchctl bootout " + label, outp);
+            for (int i = 0; i < 50 && daemon_service_loaded(uid); ++i) usleep(100 * 1000);
+        }
+
+        int rc = run_capture("launchctl bootstrap gui/" + uid + " \"" + plist_dst + "\"", outp);
+        if (rc != 0) {
+            usleep(1000 * 1000);   // one retry: launchd can still be tearing the old job down
+            rc = run_capture("launchctl bootstrap gui/" + uid + " \"" + plist_dst + "\"", outp);
+        }
+        if (rc != 0) {
+            std::fprintf(stderr, "Error: launchctl bootstrap failed (%d): %s", rc, outp.c_str());
+            return 1;
+        }
+
+        // Confirm the new daemon is answering (and, on an upgrade, that it is a new process).
+        int new_pid = 0;
+        for (int i = 0; i < 50; ++i) {
+            new_pid = current_daemon_pid();
+            if (new_pid > 0 && new_pid != old_pid) break;
+            usleep(100 * 1000);
+        }
+        if (new_pid > 0 && new_pid == old_pid) {
+            // Same PID: bootout did not take effect. Force a restart once.
+            run_capture("launchctl kickstart -k " + label, outp);
+            for (int i = 0; i < 50; ++i) {
+                new_pid = current_daemon_pid();
+                if (new_pid > 0 && new_pid != old_pid) break;
+                usleep(100 * 1000);
+            }
+        }
+        if (new_pid <= 0 || new_pid == old_pid) {
+            std::fprintf(stderr, "Error: the daemon did not come back. Check /tmp/bpds-daemon-stderr.log\n");
+            return 1;
+        }
+
+        if (old_pid > 0) {
+            std::printf("Upgraded daemon (PID %d -> %d). Config and profiles were left untouched.\n", old_pid, new_pid);
+        } else {
+            std::printf("Installed & started daemon (PID %d).\n", new_pid);
+        }
+        std::printf("CLI symlinked at %s\n", cli_dst.c_str());
+        return 0;
     }
 }
 
@@ -461,6 +535,10 @@ int main(int argc, char** argv) {
             wire += " ";
             wire += argv[i];
         }
+    }
+
+    if (cmd == "probe-active") {
+        std::fprintf(stderr, "Running the live Bluetooth format benchmark (about 20-30 seconds)...\n");
     }
 
     std::string resp;
