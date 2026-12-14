@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    # Apple Silicon runner: matches the supported platform (Metal/IOKit/IOBluetooth).
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: brew install opus pkg-config mingw-w64
+
+      - name: Build daemon, CLI, Win64 DLLs and unit tests
+        run: ./build.sh
+
+      - name: Run unit tests
+        run: |
+          # test_bt_async_probe needs a paired DualSense and is built but not run in CI.
+          status=0
+          for t in build/tests/test_*; do
+            case "$(basename "$t")" in
+              test_bt_async_probe) echo "skip $t (needs hardware)"; continue ;;
+            esac
+            echo "::group::$t"
+            "$t" || status=1
+            echo "::endgroup::"
+          done
+          exit $status
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bridgeplay-dualsense-build
+          path: |
+            build/macos/bpds
+            build/macos/bpds-daemon
+            build/win64/*.dll
+          if-no-files-found: error
