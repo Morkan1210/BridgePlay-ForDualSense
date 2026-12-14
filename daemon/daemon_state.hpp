@@ -43,6 +43,7 @@ struct DaemonMetrics {
     std::atomic<uint64_t> bt_write_us_max{0};
     std::atomic<uint64_t> bt_write_count{0};
     std::atomic<uint64_t> usb_audio_callbacks{0};
+    std::atomic<uint64_t> shm_inputs{0};
 };
 
 // Shared runtime state accessed by all daemon subsystems

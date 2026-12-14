@@ -106,6 +106,14 @@ const char* ConfigManager::bt_speaker_mode_str(BtSpeakerMode m) {
     }
 }
 
+const char* ConfigManager::virtual_hid_mode_str(BpdsVirtualHidMode m) {
+    switch (m) {
+        case BPDS_VHID_OFF: return "off";
+        case BPDS_VHID_ON:  return "on";
+        default:            return "auto";
+    }
+}
+
 Config ConfigManager::load_or_create() {
     Config cfg{};
     @autoreleasepool {
@@ -151,6 +159,12 @@ Config ConfigManager::load_or_create() {
             else if (s == "off") cfg.bt_speaker_mode = BtSpeakerMode::Off;
             else cfg.bt_speaker_mode = BtSpeakerMode::Auto;
         }
+        if ([d[@"virtual_usb_hid"] isKindOfClass:[NSString class]]) {
+            std::string s = to_lower([d[@"virtual_usb_hid"] UTF8String]);
+            if (s == "off" || s == "0" || s == "false") cfg.virtual_usb_hid = BPDS_VHID_OFF;
+            else if (s == "on" || s == "1" || s == "true") cfg.virtual_usb_hid = BPDS_VHID_ON;
+            else cfg.virtual_usb_hid = BPDS_VHID_AUTO;
+        }
         if ([d[@"speaker_output_device"] isKindOfClass:[NSString class]]) {
             std::string s = [d[@"speaker_output_device"] UTF8String];
             if (!s.empty()) cfg.speaker_output_device = s;
@@ -179,6 +193,7 @@ bool ConfigManager::save(const Config& cfg) {
             @"usb_audio_mode": [NSString stringWithUTF8String:usb_audio_mode_str(cfg.usb_audio_mode)],
             @"bt_transport": [NSString stringWithUTF8String:bt_transport_str(cfg.bt_transport)],
             @"bt_speaker_mode": [NSString stringWithUTF8String:bt_speaker_mode_str(cfg.bt_speaker_mode)],
+            @"virtual_usb_hid": [NSString stringWithUTF8String:virtual_hid_mode_str(cfg.virtual_usb_hid)],
             @"speaker_output_device": [NSString stringWithUTF8String:cfg.speaker_output_device.c_str()],
             @"bt_mic_mute": @(cfg.bt_mic_mute),
             @"debug_logging": @(cfg.debug_logging),

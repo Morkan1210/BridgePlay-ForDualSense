@@ -757,6 +757,45 @@ public:
             pv->blob.pBlobData = reinterpret_cast<BYTE*>(wf);
             return S_OK;
         }
+        // PKEY_Device_DeviceDesc ({A45C254E-DF1C-4EFD-8020-67D146A850E0}, 2)
+        if (IsEqualGUID(key.fmtid, kPkeyFriendlyName.fmtid) && key.pid == 2u) {
+            const wchar_t* s = L"DualSense Wireless Controller";
+            size_t b = (std::wcslen(s) + 1) * sizeof(wchar_t);
+            auto* p = static_cast<wchar_t*>(CoTaskMemAlloc(b));
+            if (!p) return E_OUTOFMEMORY;
+            std::memcpy(p, s, b);
+            pv->vt = VT_LPWSTR;
+            pv->pwszVal = p;
+            return S_OK;
+        }
+        // PKEY_Device_HardwareIds ({A45C254E-DF1C-4EFD-8020-67D146A850E0}, 3)
+        if (IsEqualGUID(key.fmtid, kPkeyFriendlyName.fmtid) && key.pid == 3u) {
+            const wchar_t* s = L"USB\\VID_054C&PID_0CE6&MI_00";
+            size_t b = (std::wcslen(s) + 1) * sizeof(wchar_t);
+            auto* p = static_cast<wchar_t*>(CoTaskMemAlloc(b));
+            if (!p) return E_OUTOFMEMORY;
+            std::memcpy(p, s, b);
+            pv->vt = VT_LPWSTR;
+            pv->pwszVal = p;
+            return S_OK;
+        }
+        // PKEY_Device_InstanceId ({78C34FC8-104A-4ACA-9EA4-524D52996E57}, 256)
+        static constexpr GUID kFmtidInstanceId = {0x78C34FC8u, 0x104Au, 0x4ACAu, {0x9Eu, 0xA4u, 0x52u, 0x4Du, 0x52u, 0x99u, 0x6Eu, 0x57u}};
+        if (IsEqualGUID(key.fmtid, kFmtidInstanceId) && key.pid == 256u) {
+            const wchar_t* s = L"SWD\\MMDEVAPI\\{0.0.0.00000000}.{bpds-ds5-audio-0001}";
+            size_t b = (std::wcslen(s) + 1) * sizeof(wchar_t);
+            auto* p = static_cast<wchar_t*>(CoTaskMemAlloc(b));
+            if (!p) return E_OUTOFMEMORY;
+            std::memcpy(p, s, b);
+            pv->vt = VT_LPWSTR;
+            pv->pwszVal = p;
+            return S_OK;
+        }
+        static std::atomic<int> unk_cnt{0};
+        if (unk_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
+            log_remote(BPDS_LOG_WASAPI, "VirtualPropertyStore::GetValue unhandled fmtid=%08lx pid=%lu",
+                       static_cast<unsigned long>(key.fmtid.Data1), static_cast<unsigned long>(key.pid));
+        }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE SetValue(REFPROPERTYKEY, REFPROPVARIANT) override { return STG_E_ACCESSDENIED; }
@@ -781,6 +820,11 @@ public:
             *ppv = static_cast<IAudioClient*>(new VirtualAudioClient());
             log_remote(BPDS_LOG_WASAPI, "VirtualMMDevice::Activate(IAudioClient) -> OK");
             return S_OK;
+        }
+        static std::atomic<int> unk_act{0};
+        if (unk_act.fetch_add(1, std::memory_order_relaxed) < 5) {
+            log_remote(BPDS_LOG_WASAPI, "VirtualMMDevice::Activate unhandled iid=%08lx-%04x-%04x",
+                       static_cast<unsigned long>(iid.Data1), iid.Data2, iid.Data3);
         }
         *ppv = nullptr;
         return E_NOINTERFACE;

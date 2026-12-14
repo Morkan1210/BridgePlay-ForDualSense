@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -26,6 +27,7 @@ struct IpcImpl {
     std::thread udp_thr;
     std::thread ctrl_thr;
     std::thread metrics_thr;
+    std::thread rumble_thr;
     std::atomic<bool> stop{false};
 };
 
@@ -74,7 +76,8 @@ std::string build_status_text(DaemonContext* ctx) {
         << " hapGain=" << cfg.haptics_gain
         << " trigRed=" << static_cast<int>(cfg.trigger_reduction)
         << " usbMode=" << ConfigManager::usb_audio_mode_str(cfg.usb_audio_mode)
-        << " btSpk=" << ConfigManager::bt_speaker_mode_str(cfg.bt_speaker_mode) << "\n"
+        << " btSpk=" << ConfigManager::bt_speaker_mode_str(cfg.bt_speaker_mode)
+        << " vHid=" << ConfigManager::virtual_hid_mode_str(cfg.virtual_usb_hid) << "\n"
         << "  BT Spk Output:   " << AudioEngine::instance().active_speaker_output_summary()
         << " (pref=\"" << cfg.speaker_output_device << "\")\n"
         << "  Detailed Logs:   " << (cfg.debug_logging ? "ON" : "OFF")
@@ -92,7 +95,8 @@ std::string build_status_text(DaemonContext* ctx) {
         << " hapNZ=" << ctx->metrics.hap_nz_blocks.load()
         << " spkDrops=" << ctx->metrics.spk_drops.load()
         << " spkUnder=" << ctx->metrics.spk_underruns.load()
-        << " usbCB=" << ctx->metrics.usb_audio_callbacks.load() << "\n"
+        << " usbCB=" << ctx->metrics.usb_audio_callbacks.load()
+        << " shmIn=" << ctx->metrics.shm_inputs.load() << "\n"
         << "  BT Write Lat:    avg=" << avg_ms << " ms, max=" << max_ms << " ms (n=" << wc << ")\n";
     return oss.str();
 }
@@ -169,6 +173,7 @@ std::string handle_ctrl_command(DaemonContext* ctx, const std::string& raw_cmd) 
                 << "  usb_audio_mode        = " << ConfigManager::usb_audio_mode_str(cfg.usb_audio_mode) << "\n"
                 << "  bt_transport          = " << ConfigManager::bt_transport_str(cfg.bt_transport) << "\n"
                 << "  bt_speaker_mode       = " << ConfigManager::bt_speaker_mode_str(cfg.bt_speaker_mode) << "\n"
+                << "  virtual_usb_hid       = " << ConfigManager::virtual_hid_mode_str(cfg.virtual_usb_hid) << "\n"
                 << "  speaker_output_device = " << cfg.speaker_output_device << "\n"
                 << "  bt_mic_mute           = " << (cfg.bt_mic_mute ? "true" : "false") << "\n"
                 << "  debug_logging         = " << (cfg.debug_logging ? "true" : "false") << "\n"
@@ -196,6 +201,10 @@ std::string handle_ctrl_command(DaemonContext* ctx, const std::string& raw_cmd) 
                 else if (val == "bt_experimental") ctx->cfg.bt_speaker_mode = BtSpeakerMode::BtExperimental;
                 else if (val == "off") ctx->cfg.bt_speaker_mode = BtSpeakerMode::Off;
                 else ctx->cfg.bt_speaker_mode = BtSpeakerMode::Auto;
+            } else if (key == "virtual_usb_hid") {
+                if (val == "off" || val == "0" || val == "false") ctx->cfg.virtual_usb_hid = BPDS_VHID_OFF;
+                else if (val == "on" || val == "1" || val == "true") ctx->cfg.virtual_usb_hid = BPDS_VHID_ON;
+                else ctx->cfg.virtual_usb_hid = BPDS_VHID_AUTO;
             } else if (key == "speaker_output_device") {
                 ctx->cfg.speaker_output_device = val.empty() ? "default" : val;
             } else if (key == "bt_mic_mute") {
@@ -309,6 +318,7 @@ void udp_loop(DaemonContext* ctx) {
                 st.hdr.magic = BPDS_IPC_MAGIC;
                 st.hdr.version = BPDS_IPC_VERSION;
                 st.hdr.type = BPDS_MSG_STATUS;
+                st.hdr.flags = static_cast<uint8_t>(ctx->snapshot_config().virtual_usb_hid);
                 st.hdr.reserved = ctx->default_audio_epoch.load(std::memory_order_acquire);
                 st.hdr.payload_size = sizeof(BpdsMsgStatus) - sizeof(BpdsHeader);
 
@@ -449,6 +459,60 @@ void metrics_loop(DaemonContext* ctx) {
     }
 }
 
+void rumble_bridge_loop(DaemonContext* ctx) {
+    // Lightweight bridge for Wine/REFramework scripts writing "L R MS\n" (or "L R MS SEQ\n") to /tmp/bpds-rumble
+    constexpr const char* kRumblePath = "/tmp/bpds-rumble";
+    uint64_t last_seq = 0;
+    uint8_t active_l = 0;
+    uint8_t active_r = 0;
+    uint64_t stop_at_ms = 0;
+    struct timespec last_mtime{};
+
+    auto send_lr = [&](uint8_t l, uint8_t r) {
+        uint8_t usb[48]{};
+        usb[0]  = DS5_USB_REPORT_ID;
+        usb[1]  = 0x03u; // compatible rumble + motor select
+        usb[3]  = r;     // right (high-freq)
+        usb[4]  = l;     // left (low-freq)
+        usb[39] = 0x04u; // modern BT rumble
+        DeviceManager::instance().route_hid_output(usb, sizeof(usb), 3);
+    };
+
+    while (!g_ipc.stop.load(std::memory_order_acquire) && ctx->running.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        uint64_t now = steady_now_ms();
+        struct stat st{};
+        if (stat(kRumblePath, &st) == 0) {
+            if (st.st_mtimespec.tv_sec != last_mtime.tv_sec || st.st_mtimespec.tv_nsec != last_mtime.tv_nsec) {
+                last_mtime = st.st_mtimespec;
+                FILE* fp = std::fopen(kRumblePath, "r");
+                if (fp) {
+                    unsigned l = 0, r = 0, ms = 0;
+                    unsigned long long seq = 0;
+                    int n = std::fscanf(fp, "%u %u %u %llu", &l, &r, &ms, &seq);
+                    std::fclose(fp);
+                    if (n >= 3 && (n < 4 || seq != last_seq)) {
+                        if (n >= 4) last_seq = seq;
+                        if (l > 255) l = 255;
+                        if (r > 255) r = 255;
+                        if (ms > 3000) ms = 3000;
+                        active_l = static_cast<uint8_t>(l);
+                        active_r = static_cast<uint8_t>(r);
+                        stop_at_ms = (active_l || active_r) ? (now + std::max<uint64_t>(40, ms)) : 0;
+                        send_lr(active_l, active_r);
+                    }
+                }
+            }
+        }
+        if (stop_at_ms != 0 && now >= stop_at_ms) {
+            stop_at_ms = 0;
+            active_l = 0;
+            active_r = 0;
+            send_lr(0, 0);
+        }
+    }
+}
+
 } // namespace
 
 IpcServer& IpcServer::instance() {
@@ -465,6 +529,7 @@ void IpcServer::start() {
     g_ipc.udp_thr = std::thread(udp_loop, ctx_);
     g_ipc.ctrl_thr = std::thread(ctrl_socket_loop, ctx_);
     g_ipc.metrics_thr = std::thread(metrics_loop, ctx_);
+    g_ipc.rumble_thr = std::thread(rumble_bridge_loop, ctx_);
 }
 
 void IpcServer::stop() {
@@ -474,6 +539,7 @@ void IpcServer::stop() {
     if (g_ipc.udp_thr.joinable()) g_ipc.udp_thr.join();
     if (g_ipc.ctrl_thr.joinable()) g_ipc.ctrl_thr.join();
     if (g_ipc.metrics_thr.joinable()) g_ipc.metrics_thr.join();
+    if (g_ipc.rumble_thr.joinable()) g_ipc.rumble_thr.join();
 }
 
 } // namespace bpds

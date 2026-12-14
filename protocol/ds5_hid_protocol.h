@@ -592,6 +592,42 @@ static inline Ds5InputParsed ds5_parse_input_report(const uint8_t* report, size_
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// Normalize any DualSense input report (USB 64B 0x01 or BT 78B 0x31) into a
+// canonical Windows USB 64-byte 0x01 input report.
+// Returns true if input was valid and normalized.
+// ---------------------------------------------------------------------------
+static inline bool ds5_normalize_input_to_usb01(const uint8_t* raw, size_t len, uint8_t out_usb64[64]) {
+    if (!raw || !out_usb64) return false;
+    if (raw[0] == 0x01u && len >= 64u) {
+        memcpy(out_usb64, raw, 64u);
+        return true;
+    }
+    if (raw[0] == 0x31u && len >= 78u) {
+        out_usb64[0] = 0x01u;
+        // BT 0x31 layout: [0]=0x31, [1]=bt_seq/tag, [2..64]=63B USB payload (identical offsets!)
+        memcpy(&out_usb64[1], &raw[2], 63u);
+        return true;
+    }
+    if (raw[0] == 0x01u && len >= 10u) {
+        // Basic 10-byte BT 0x01 fallback before Feature 0x05 unlocks 0x31:
+        // [0]=0x01, [1]=LX, [2]=LY, [3]=RX, [4]=RY, [5]=btn0, [6]=btn1, [7]=btn2, [8]=L2, [9]=R2
+        memset(out_usb64, 0, 64u);
+        out_usb64[0] = 0x01u;
+        out_usb64[1] = raw[1]; // LX
+        out_usb64[2] = raw[2]; // LY
+        out_usb64[3] = raw[3]; // RX
+        out_usb64[4] = raw[4]; // RY
+        out_usb64[5] = raw[8]; // L2 analog
+        out_usb64[6] = raw[9]; // R2 analog
+        out_usb64[8] = raw[5]; // dpad + face buttons
+        out_usb64[9] = raw[6]; // shoulders + options/share + L3/R3
+        out_usb64[10] = raw[7]; // PS + touchpad + mute
+        return true;
+    }
+    return false;
+}
+
 #ifdef __cplusplus
 }
 #endif

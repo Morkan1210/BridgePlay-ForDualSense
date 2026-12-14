@@ -4,3 +4,13 @@ EXPORTS
     bpds_core_on_hid_get_attributes
     bpds_core_on_hid_set_output_report
     bpds_core_wrap_mmdev_enumerator
+    bpds_core_vhid_is_handle
+    bpds_core_vhid_is_preparsed
+    bpds_core_vhid_get_attributes
+    bpds_core_vhid_get_preparsed
+    bpds_core_vhid_free_preparsed
+    bpds_core_vhid_get_caps
+    bpds_core_vhid_get_feature
+    bpds_core_vhid_set_feature
+    bpds_core_vhid_get_input_report
+    bpds_core_vhid_get_string

@@ -16,6 +16,8 @@
 #include "protocol/bpds_ipc.h"
 #include "protocol/ds5_hid_protocol.h"
 #include "win64/bpds_core_api.h"
+#include "win64/steam_input_bridge.hpp"
+#include "win64/virtual_usb_hid.hpp"
 #include "win64/wasapi_virtual_device.hpp"
 
 namespace bpds_win {
@@ -46,6 +48,8 @@ std::atomic<bool>     g_log_enabled{false};
 std::atomic<uint32_t> g_log_mask{BPDS_LOG_NONE};
 std::atomic<ULONGLONG> g_last_rx_ms{0};
 std::atomic<int>      g_default_audio_epoch{-1};
+std::atomic<uint8_t>  g_virtual_hid_mode{BPDS_VHID_AUTO};
+std::atomic<bool>     g_lib_sce_pad_loaded{false};
 
 std::mutex g_guid_mu;
 GUID g_container_guid = {0xD5B70001u, 0x504Eu, 0x5900u, {0x44u, 0x53u, 0x35u, 0x41u, 0x55u, 0x44u, 0x49u, 0x4Fu}};
@@ -193,6 +197,7 @@ bool query_hello_sync() {
         g_mic_plugged.store(st.mic_plugged != 0, std::memory_order_release);
         g_log_enabled.store(st.log_enabled != 0, std::memory_order_relaxed);
         g_log_mask.store(st.log_category_mask, std::memory_order_relaxed);
+        g_virtual_hid_mode.store(st.hdr.flags & 0x03u, std::memory_order_release);
         {
             std::lock_guard<std::mutex> glk(g_guid_mu);
             std::memcpy(&g_container_guid, st.container_guid, 16);
@@ -228,7 +233,7 @@ bool query_hello_sync() {
     return got;
 }
 
-void send_hid_output(const void* data, size_t len, uint8_t source_api) {
+void send_hid_output_udp(const void* data, size_t len, uint8_t source_api) {
     if (!data || len < DS5_USB_REPORT_SIZE) return;
     BpdsMsgHidOutput msg{};
     msg.hdr.magic = BPDS_IPC_MAGIC;
@@ -268,6 +273,42 @@ bool patch_iat(HMODULE mod, const char* dll_name, const char* func_name, void* h
             if (IMAGE_SNAP_BY_ORDINAL64(orig_t->u1.Ordinal)) continue;
             auto* ibn = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + orig_t->u1.AddressOfData);
             if (std::strcmp(reinterpret_cast<const char*>(ibn->Name), func_name) != 0) continue;
+            void* cur = reinterpret_cast<void*>(iat_t->u1.Function);
+            if (cur == hook_fn) { patched = true; continue; }
+            if (out_orig && !*out_orig) *out_orig = cur;
+            DWORD oldp = 0;
+            if (VirtualProtect(&iat_t->u1.Function, sizeof(ULONGLONG), PAGE_READWRITE, &oldp)) {
+                iat_t->u1.Function = reinterpret_cast<ULONGLONG>(hook_fn);
+                DWORD dummy = 0;
+                VirtualProtect(&iat_t->u1.Function, sizeof(ULONGLONG), oldp, &dummy);
+                patched = true;
+            }
+        }
+    }
+    return patched;
+}
+
+bool patch_iat_ordinal(HMODULE mod, const char* dll_name, uint16_t ordinal, void* hook_fn, void** out_orig) {
+    if (!mod || !dll_name) return false;
+    auto* base = reinterpret_cast<uint8_t*>(mod);
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    const auto& imp = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (imp.VirtualAddress == 0 || imp.Size == 0) return false;
+
+    bool patched = false;
+    auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + imp.VirtualAddress);
+    for (; desc->Name != 0; ++desc) {
+        const char* mname = reinterpret_cast<const char*>(base + desc->Name);
+        if (_stricmp(mname, dll_name) != 0) continue;
+        auto* orig_t = reinterpret_cast<IMAGE_THUNK_DATA64*>(
+            base + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
+        auto* iat_t = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + desc->FirstThunk);
+        for (; orig_t->u1.AddressOfData != 0; ++orig_t, ++iat_t) {
+            if (!IMAGE_SNAP_BY_ORDINAL64(orig_t->u1.Ordinal)) continue;
+            if (IMAGE_ORDINAL64(orig_t->u1.Ordinal) != ordinal) continue;
             void* cur = reinterpret_cast<void*>(iat_t->u1.Function);
             if (cur == hook_fn) { patched = true; continue; }
             if (out_orig && !*out_orig) *out_orig = cur;
@@ -329,6 +370,9 @@ void patch_usb02_inline(uint8_t out48[DS5_USB_REPORT_SIZE], const void* src_buf)
 }
 
 BOOL WINAPI hooked_CloseHandle(HANDLE hObject) {
+    if (VirtualUsbHid::instance().close_virtual_handle(hObject)) {
+        return TRUE;
+    }
     if (hObject && hObject != INVALID_HANDLE_VALUE) {
         std::lock_guard<std::mutex> lk(g_hid_handles_mu);
         g_ds5_hid_handles.erase(hObject);
@@ -354,7 +398,7 @@ BOOL WINAPI hooked_ScePadWriteFile(
                        ? g_orig_scepad_writefile(hFile, patched, nBytes, lpWritten, lpOv)
                        : WriteFile(hFile, patched, nBytes, lpWritten, lpOv);
         }
-        send_hid_output(lpBuffer, nBytes, 1 /* libScePad */);
+        send_hid_output_udp(lpBuffer, nBytes, 1 /* libScePad */);
         if (lpWritten) *lpWritten = nBytes;
         if (lpOv) {
             lpOv->Internal = 0;
@@ -372,6 +416,9 @@ BOOL WINAPI hooked_ScePadWriteFile(
 BOOL WINAPI hooked_GenericWriteFile(
     HANDLE hFile, LPCVOID lpBuffer, DWORD nBytes, LPDWORD lpWritten, LPOVERLAPPED lpOv)
 {
+    if (VirtualUsbHid::instance().is_virtual_handle(hFile)) {
+        return VirtualUsbHid::instance().write_output(hFile, lpBuffer, nBytes, lpWritten, lpOv);
+    }
     if (g_connected.load(std::memory_order_acquire) &&
         is_dualsense_output_report(lpBuffer, nBytes) &&
         GetFileType(hFile) != FILE_TYPE_DISK) {
@@ -390,7 +437,7 @@ BOOL WINAPI hooked_GenericWriteFile(
                            ? g_orig_exe_writefile(hFile, patched, nBytes, lpWritten, lpOv)
                            : WriteFile(hFile, patched, nBytes, lpWritten, lpOv);
             }
-            send_hid_output(lpBuffer, nBytes, 2 /* Raw HID WriteFile */);
+            send_hid_output_udp(lpBuffer, nBytes, 2 /* Raw HID WriteFile */);
             if (lpWritten) *lpWritten = nBytes;
             if (lpOv) {
                 lpOv->Internal = 0;
@@ -515,6 +562,7 @@ int32_t hooked_scePadGetControllerBusType(int32_t handle, int32_t* pBusType) {
 
 void hook_lib_sce_pad(HMODULE mod) {
     if (!mod) return;
+    g_lib_sce_pad_loaded.store(true, std::memory_order_release);
     static std::mutex mu;
     static std::unordered_set<HMODULE> done;
     std::lock_guard<std::mutex> lk(mu);
@@ -650,6 +698,465 @@ bool is_system_dll_path(const wchar_t* full_path) {
            std::wcsstr(lower, L"\\windows\\syswow64\\") != nullptr;
 }
 
+// ---------------------------------------------------------------------------
+// v1.1 Virtual USB DualSense Raw HID IAT Hooks (SetupAPI + File I/O)
+// ---------------------------------------------------------------------------
+using FnSetupDiGetClassDevsW = HDEVINFO(WINAPI*)(const GUID*, PCWSTR, HWND, DWORD);
+using FnSetupDiGetClassDevsA = HDEVINFO(WINAPI*)(const GUID*, PCSTR, HWND, DWORD);
+using FnSetupDiEnumDeviceInterfaces = BOOL(WINAPI*)(HDEVINFO, PSP_DEVINFO_DATA, const GUID*, DWORD, PSP_DEVICE_INTERFACE_DATA);
+using FnSetupDiGetDeviceInterfaceDetailW = BOOL(WINAPI*)(HDEVINFO, PSP_DEVICE_INTERFACE_DATA, PSP_DEVICE_INTERFACE_DETAIL_DATA_W, DWORD, PDWORD, PSP_DEVINFO_DATA);
+using FnSetupDiGetDeviceInterfaceDetailA = BOOL(WINAPI*)(HDEVINFO, PSP_DEVICE_INTERFACE_DATA, PSP_DEVICE_INTERFACE_DETAIL_DATA_A, DWORD, PDWORD, PSP_DEVINFO_DATA);
+using FnSetupDiGetDevicePropertyW = BOOL(WINAPI*)(HDEVINFO, PSP_DEVINFO_DATA, const void*, ULONG*, PBYTE, DWORD, PDWORD, DWORD);
+using FnSetupDiGetDeviceInstanceIdW = BOOL(WINAPI*)(HDEVINFO, PSP_DEVINFO_DATA, PWSTR, DWORD, PDWORD);
+using FnSetupDiGetDeviceRegistryPropertyW = BOOL(WINAPI*)(HDEVINFO, PSP_DEVINFO_DATA, DWORD, PDWORD, PBYTE, DWORD, PDWORD);
+using FnSetupDiDestroyDeviceInfoList = BOOL(WINAPI*)(HDEVINFO);
+using FnCreateFileW = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+using FnCreateFileA = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+using FnReadFile = BOOL(WINAPI*)(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+using FnGetOverlappedResult = BOOL(WINAPI*)(HANDLE, LPOVERLAPPED, LPDWORD, BOOL);
+using FnCancelIo = BOOL(WINAPI*)(HANDLE);
+using FnCancelIoEx = BOOL(WINAPI*)(HANDLE, LPOVERLAPPED);
+
+FnSetupDiGetClassDevsW             g_orig_setupdi_get_class_devs_w = nullptr;
+FnSetupDiGetClassDevsA             g_orig_setupdi_get_class_devs_a = nullptr;
+FnSetupDiEnumDeviceInterfaces      g_orig_setupdi_enum_if = nullptr;
+FnSetupDiGetDeviceInterfaceDetailW g_orig_setupdi_detail_w = nullptr;
+FnSetupDiGetDeviceInterfaceDetailA g_orig_setupdi_detail_a = nullptr;
+FnSetupDiGetDevicePropertyW        g_orig_setupdi_get_prop_w = nullptr;
+FnSetupDiGetDeviceInstanceIdW      g_orig_setupdi_get_inst_id_w = nullptr;
+FnSetupDiGetDeviceRegistryPropertyW g_orig_setupdi_get_reg_prop_w = nullptr;
+FnSetupDiDestroyDeviceInfoList     g_orig_setupdi_destroy = nullptr;
+FnCreateFileW                      g_orig_create_file_w = nullptr;
+FnCreateFileA                      g_orig_create_file_a = nullptr;
+FnReadFile                         g_orig_read_file = nullptr;
+FnGetOverlappedResult              g_orig_get_overlapped = nullptr;
+FnCancelIo                         g_orig_cancel_io = nullptr;
+FnCancelIoEx                       g_orig_cancel_io_ex = nullptr;
+
+using FnSetupDiEnumDeviceInfo = BOOL(WINAPI*)(HDEVINFO, DWORD, PSP_DEVINFO_DATA);
+using FnDirectInput8Create = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, LPVOID*, void*);
+using FnRegisterRawInputDevices = BOOL(WINAPI*)(const RAWINPUTDEVICE*, UINT, UINT);
+using FnXInputGetState = DWORD(WINAPI*)(DWORD, void*);
+using FnRoGetActivationFactory = HRESULT(WINAPI*)(void*, REFIID, void**);
+using FnWindowsGetStringRawBuffer = const wchar_t*(WINAPI*)(void*, uint32_t*);
+FnSetupDiEnumDeviceInfo            g_orig_setupdi_enum_dev_info = nullptr;
+FnDirectInput8Create               g_orig_dinput8_create = nullptr;
+FnRegisterRawInputDevices          g_orig_reg_raw_input = nullptr;
+FnXInputGetState                   g_orig_xinput_get_state = nullptr;
+FnRoGetActivationFactory           g_orig_ro_get_act_factory = nullptr;
+
+DWORD WINAPI hooked_XInputGetState(DWORD dwUserIndex, void* pState) {
+    DWORD rc = g_orig_xinput_get_state ? g_orig_xinput_get_state(dwUserIndex, pState) : ERROR_DEVICE_NOT_CONNECTED;
+    static std::atomic<int> log_cnt{0};
+    if (dwUserIndex == 0 && log_cnt.fetch_add(1, std::memory_order_relaxed) < 3) {
+        log_remote(BPDS_LOG_HID, "XInputGetState(idx=0) -> rc=%lu", static_cast<unsigned long>(rc));
+    }
+    return rc;
+}
+
+HRESULT WINAPI hooked_RoGetActivationFactory(void* activatableClassId, REFIID iid, void** factory) {
+    HRESULT hr = g_orig_ro_get_act_factory ? g_orig_ro_get_act_factory(activatableClassId, iid, factory) : E_FAIL;
+    const wchar_t* cname = L"?";
+    if (HMODULE m = GetModuleHandleW(L"api-ms-win-core-winrt-string-l1-1-0.dll")) {
+        auto fn = reinterpret_cast<FnWindowsGetStringRawBuffer>(GetProcAddress(m, "WindowsGetStringRawBuffer"));
+        if (fn && activatableClassId) {
+            uint32_t len = 0;
+            const wchar_t* s = fn(activatableClassId, &len);
+            if (s) cname = s;
+        }
+    }
+    log_remote(BPDS_LOG_HID, "RoGetActivationFactory(%ls) -> hr=0x%08lx", cname, static_cast<unsigned long>(hr));
+    return hr;
+}
+
+HDEVINFO WINAPI hooked_SetupDiGetClassDevsW(const GUID* ClassGuid, PCWSTR Enumerator, HWND hwndParent, DWORD Flags) {
+    HDEVINFO h = g_orig_setupdi_get_class_devs_w
+                     ? g_orig_setupdi_get_class_devs_w(ClassGuid, Enumerator, hwndParent, Flags)
+                     : SetupDiGetClassDevsW(ClassGuid, Enumerator, hwndParent, Flags);
+    VirtualUsbHid::instance().track_hdevinfo(h, ClassGuid);
+    static std::atomic<int> log_cnt{0};
+    if (log_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
+        log_remote(BPDS_LOG_HID, "SetupDiGetClassDevsW(guid=%08lx, enum=%ls, flags=0x%lx) -> %p",
+                   ClassGuid ? static_cast<unsigned long>(ClassGuid->Data1) : 0ul,
+                   Enumerator ? Enumerator : L"null",
+                   static_cast<unsigned long>(Flags), h);
+    }
+    return h;
+}
+
+BOOL WINAPI hooked_SetupDiEnumDeviceInfo(HDEVINFO DeviceInfoSet, DWORD MemberIndex, PSP_DEVINFO_DATA DeviceInfoData) {
+    BOOL ok = g_orig_setupdi_enum_dev_info
+                  ? g_orig_setupdi_enum_dev_info(DeviceInfoSet, MemberIndex, DeviceInfoData)
+                  : SetupDiEnumDeviceInfo(DeviceInfoSet, MemberIndex, DeviceInfoData);
+    static std::atomic<int> log_cnt{0};
+    if (MemberIndex == 0 && log_cnt.fetch_add(1, std::memory_order_relaxed) < 6) {
+        log_remote(BPDS_LOG_HID, "SetupDiEnumDeviceInfo(%p, idx=0) -> %d", DeviceInfoSet, ok ? 1 : 0);
+    }
+    return ok;
+}
+
+HRESULT WINAPI hooked_DirectInput8Create(HINSTANCE hinst, DWORD dwVersion, REFIID riidltf, LPVOID* ppvOut, void* punkOuter) {
+    HRESULT hr = g_orig_dinput8_create ? g_orig_dinput8_create(hinst, dwVersion, riidltf, ppvOut, punkOuter) : E_FAIL;
+    log_remote(BPDS_LOG_HID, "DirectInput8Create(ver=0x%lx) -> hr=0x%08lx", static_cast<unsigned long>(dwVersion), static_cast<unsigned long>(hr));
+    return hr;
+}
+
+BOOL WINAPI hooked_RegisterRawInputDevices(const RAWINPUTDEVICE* pRawInputDevices, UINT uiNumDevices, UINT cbSize) {
+    BOOL ok = g_orig_reg_raw_input
+                  ? g_orig_reg_raw_input(pRawInputDevices, uiNumDevices, cbSize)
+                  : RegisterRawInputDevices(pRawInputDevices, uiNumDevices, cbSize);
+    for (UINT i = 0; i < uiNumDevices && i < 8 && pRawInputDevices; ++i) {
+        log_remote(BPDS_LOG_HID, "RegisterRawInputDevices[%u]: UP=0x%04x U=0x%04x flags=0x%lx -> %d",
+                   i, pRawInputDevices[i].usUsagePage, pRawInputDevices[i].usUsage,
+                   static_cast<unsigned long>(pRawInputDevices[i].dwFlags), ok ? 1 : 0);
+    }
+    return ok;
+}
+
+HDEVINFO WINAPI hooked_SetupDiGetClassDevsA(const GUID* ClassGuid, PCSTR Enumerator, HWND hwndParent, DWORD Flags) {
+    HDEVINFO h = g_orig_setupdi_get_class_devs_a
+                     ? g_orig_setupdi_get_class_devs_a(ClassGuid, Enumerator, hwndParent, Flags)
+                     : SetupDiGetClassDevsA(ClassGuid, Enumerator, hwndParent, Flags);
+    VirtualUsbHid::instance().track_hdevinfo(h, ClassGuid);
+    return h;
+}
+
+BOOL WINAPI hooked_SetupDiDestroyDeviceInfoList(HDEVINFO DeviceInfoSet) {
+    VirtualUsbHid::instance().untrack_hdevinfo(DeviceInfoSet);
+    return g_orig_setupdi_destroy
+               ? g_orig_setupdi_destroy(DeviceInfoSet)
+               : SetupDiDestroyDeviceInfoList(DeviceInfoSet);
+}
+
+BOOL WINAPI hooked_SetupDiEnumDeviceInterfaces(
+    HDEVINFO DeviceInfoSet, PSP_DEVINFO_DATA DeviceInfoData, const GUID* InterfaceClassGuid,
+    DWORD MemberIndex, PSP_DEVICE_INTERFACE_DATA DeviceInterfaceData)
+{
+    auto call_orig = [&](DWORD idx) -> BOOL {
+        return g_orig_setupdi_enum_if
+                   ? g_orig_setupdi_enum_if(DeviceInfoSet, DeviceInfoData, InterfaceClassGuid, idx, DeviceInterfaceData)
+                   : SetupDiEnumDeviceInterfaces(DeviceInfoSet, DeviceInfoData, InterfaceClassGuid, idx, DeviceInterfaceData);
+    };
+
+    if (!InterfaceClassGuid || !IsEqualGUID(*InterfaceClassGuid, kGuidDevInterfaceHid) ||
+        !VirtualUsbHid::instance().is_active()) {
+        return call_orig(MemberIndex);
+    }
+
+    VirtualEnumState st{};
+    if (!VirtualUsbHid::instance().get_enum_state(DeviceInfoSet, &st)) {
+        st.is_hid_class = true;
+    }
+    if (MemberIndex == 0) {
+        st.real_index_cursor = 0;
+        st.virtual_emitted = false;
+        st.last_caller_index = 0;
+    }
+
+    // Enumerate real HID devices while skipping Wine's broken 054c:0ce6 / 0df2 duplicates
+    while (!st.virtual_emitted) {
+        BOOL ok = call_orig(st.real_index_cursor);
+        if (!ok) {
+            // Reached end of real HID list -> emit our clean Virtual USB DualSense!
+            if (DeviceInterfaceData) {
+                DeviceInterfaceData->cbSize = sizeof(SP_DEVICE_INTERFACE_DATA);
+                DeviceInterfaceData->InterfaceClassGuid = kGuidDevInterfaceHid;
+                DeviceInterfaceData->Flags = SPINT_ACTIVE;
+                DeviceInterfaceData->Reserved = kVirtualIfMarker;
+            }
+            st.virtual_emitted = true;
+            VirtualUsbHid::instance().set_enum_state(DeviceInfoSet, st);
+            log_remote(BPDS_LOG_HID, "SetupDiEnumDeviceInterfaces emitted Virtual USB DualSense (idx=%lu)", static_cast<unsigned long>(MemberIndex));
+            SetLastError(ERROR_SUCCESS);
+            return TRUE;
+        }
+        st.real_index_cursor++;
+        // Probe device path to check if it's a duplicate Wine DualSense
+        bool skip_dup = false;
+        if (DeviceInterfaceData) {
+            uint8_t buf[1024]{};
+            auto* det = reinterpret_cast<PSP_DEVICE_INTERFACE_DETAIL_DATA_W>(buf);
+            det->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+            BOOL dok = g_orig_setupdi_detail_w
+                           ? g_orig_setupdi_detail_w(DeviceInfoSet, DeviceInterfaceData, det, sizeof(buf), nullptr, nullptr)
+                           : SetupDiGetDeviceInterfaceDetailW(DeviceInfoSet, DeviceInterfaceData, det, sizeof(buf), nullptr, nullptr);
+            if (dok && VirtualUsbHid::is_real_wine_dualsense_path_w(det->DevicePath)) {
+                skip_dup = true;
+            }
+        }
+        if (!skip_dup) {
+            VirtualUsbHid::instance().set_enum_state(DeviceInfoSet, st);
+            return TRUE;
+        }
+    }
+
+    SetLastError(ERROR_NO_MORE_ITEMS);
+    return FALSE;
+}
+
+BOOL WINAPI hooked_SetupDiGetDeviceInterfaceDetailW(
+    HDEVINFO DeviceInfoSet, PSP_DEVICE_INTERFACE_DATA DeviceInterfaceData,
+    PSP_DEVICE_INTERFACE_DETAIL_DATA_W DeviceInterfaceDetailData, DWORD DeviceInterfaceDetailDataSize,
+    PDWORD RequiredSize, PSP_DEVINFO_DATA DeviceInfoData)
+{
+    if (DeviceInterfaceData && DeviceInterfaceData->Reserved == kVirtualIfMarker) {
+        std::wstring path = VirtualUsbHid::instance().device_path_w();
+        DWORD needed = static_cast<DWORD>(offsetof(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath) +
+                                          (path.size() + 1) * sizeof(wchar_t));
+        if (RequiredSize) *RequiredSize = needed;
+        if (DeviceInfoData && DeviceInfoData->cbSize >= sizeof(SP_DEVINFO_DATA)) {
+            DeviceInfoData->ClassGuid = kGuidDevInterfaceHid;
+            DeviceInfoData->DevInst = kVirtualDevInst;
+            DeviceInfoData->Reserved = kVirtualIfMarker;
+        }
+        if (!DeviceInterfaceDetailData || DeviceInterfaceDetailDataSize < needed) {
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        std::memcpy(DeviceInterfaceDetailData->DevicePath, path.c_str(), (path.size() + 1) * sizeof(wchar_t));
+        SetLastError(ERROR_SUCCESS);
+        return TRUE;
+    }
+    return g_orig_setupdi_detail_w
+               ? g_orig_setupdi_detail_w(DeviceInfoSet, DeviceInterfaceData, DeviceInterfaceDetailData,
+                                         DeviceInterfaceDetailDataSize, RequiredSize, DeviceInfoData)
+               : SetupDiGetDeviceInterfaceDetailW(DeviceInfoSet, DeviceInterfaceData, DeviceInterfaceDetailData,
+                                                  DeviceInterfaceDetailDataSize, RequiredSize, DeviceInfoData);
+}
+
+BOOL WINAPI hooked_SetupDiGetDeviceInterfaceDetailA(
+    HDEVINFO DeviceInfoSet, PSP_DEVICE_INTERFACE_DATA DeviceInterfaceData,
+    PSP_DEVICE_INTERFACE_DETAIL_DATA_A DeviceInterfaceDetailData, DWORD DeviceInterfaceDetailDataSize,
+    PDWORD RequiredSize, PSP_DEVINFO_DATA DeviceInfoData)
+{
+    if (DeviceInterfaceData && DeviceInterfaceData->Reserved == kVirtualIfMarker) {
+        std::string path = VirtualUsbHid::instance().device_path_a();
+        DWORD needed = static_cast<DWORD>(offsetof(SP_DEVICE_INTERFACE_DETAIL_DATA_A, DevicePath) +
+                                          path.size() + 1);
+        if (RequiredSize) *RequiredSize = needed;
+        if (DeviceInfoData && DeviceInfoData->cbSize >= sizeof(SP_DEVINFO_DATA)) {
+            DeviceInfoData->ClassGuid = kGuidDevInterfaceHid;
+            DeviceInfoData->DevInst = kVirtualDevInst;
+            DeviceInfoData->Reserved = kVirtualIfMarker;
+        }
+        if (!DeviceInterfaceDetailData || DeviceInterfaceDetailDataSize < needed) {
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        std::memcpy(DeviceInterfaceDetailData->DevicePath, path.c_str(), path.size() + 1);
+        SetLastError(ERROR_SUCCESS);
+        return TRUE;
+    }
+    return g_orig_setupdi_detail_a
+               ? g_orig_setupdi_detail_a(DeviceInfoSet, DeviceInterfaceData, DeviceInterfaceDetailData,
+                                         DeviceInterfaceDetailDataSize, RequiredSize, DeviceInfoData)
+               : SetupDiGetDeviceInterfaceDetailA(DeviceInfoSet, DeviceInterfaceData, DeviceInterfaceDetailData,
+                                                  DeviceInterfaceDetailDataSize, RequiredSize, DeviceInfoData);
+}
+
+BOOL WINAPI hooked_SetupDiGetDevicePropertyW(
+    HDEVINFO DeviceInfoSet, PSP_DEVINFO_DATA DeviceInfoData, const void* PropertyKey,
+    ULONG* PropertyType, PBYTE PropertyBuffer, DWORD PropertyBufferSize, PDWORD RequiredSize, DWORD Flags)
+{
+    if (DeviceInfoData && DeviceInfoData->DevInst == kVirtualDevInst && PropertyKey) {
+        auto* pk = reinterpret_cast<const BPDS_DEVPROPKEY*>(PropertyKey);
+        if (IsEqualGUID(pk->fmtid, kDevPropFmtidContainerId) && pk->pid == 2u) {
+            if (PropertyType) *PropertyType = 13u; // DEVPROP_TYPE_GUID
+            if (RequiredSize) *RequiredSize = sizeof(GUID);
+            if (!PropertyBuffer || PropertyBufferSize < sizeof(GUID)) {
+                SetLastError(ERROR_INSUFFICIENT_BUFFER);
+                return FALSE;
+            }
+            GUID g{};
+            get_container_guid(&g);
+            std::memcpy(PropertyBuffer, &g, sizeof(GUID));
+            log_remote(BPDS_LOG_HID, "SetupDiGetDevicePropertyW(ContainerId) -> Virtual GUID");
+            SetLastError(ERROR_SUCCESS);
+            return TRUE;
+        }
+        log_remote(BPDS_LOG_HID, "SetupDiGetDevicePropertyW(virtual, pid=%lu) unhandled", static_cast<unsigned long>(pk->pid));
+    }
+    if (g_orig_setupdi_get_prop_w) {
+        return g_orig_setupdi_get_prop_w(DeviceInfoSet, DeviceInfoData, PropertyKey, PropertyType,
+                                         PropertyBuffer, PropertyBufferSize, RequiredSize, Flags);
+    }
+    SetLastError(ERROR_NOT_FOUND);
+    return FALSE;
+}
+
+BOOL WINAPI hooked_SetupDiGetDeviceInstanceIdW(
+    HDEVINFO DeviceInfoSet, PSP_DEVINFO_DATA DeviceInfoData,
+    PWSTR DeviceInstanceId, DWORD DeviceInstanceIdSize, PDWORD RequiredSize)
+{
+    if (DeviceInfoData && DeviceInfoData->DevInst == kVirtualDevInst) {
+        const wchar_t* inst = VirtualUsbHid::instance().is_edge()
+                                  ? L"HID\\VID_054C&PID_0DF2&MI_03\\7&BPDS0001&0&0000"
+                                  : L"HID\\VID_054C&PID_0CE6&MI_03\\7&BPDS0001&0&0000";
+        DWORD need = static_cast<DWORD>(std::wcslen(inst) + 1);
+        if (RequiredSize) *RequiredSize = need;
+        if (!DeviceInstanceId || DeviceInstanceIdSize < need) {
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        std::memcpy(DeviceInstanceId, inst, need * sizeof(wchar_t));
+        log_remote(BPDS_LOG_HID, "SetupDiGetDeviceInstanceIdW(virtual) -> %ls", inst);
+        SetLastError(ERROR_SUCCESS);
+        return TRUE;
+    }
+    return g_orig_setupdi_get_inst_id_w
+               ? g_orig_setupdi_get_inst_id_w(DeviceInfoSet, DeviceInfoData, DeviceInstanceId, DeviceInstanceIdSize, RequiredSize)
+               : SetupDiGetDeviceInstanceIdW(DeviceInfoSet, DeviceInfoData, DeviceInstanceId, DeviceInstanceIdSize, RequiredSize);
+}
+
+BOOL WINAPI hooked_SetupDiGetDeviceRegistryPropertyW(
+    HDEVINFO DeviceInfoSet, PSP_DEVINFO_DATA DeviceInfoData, DWORD Property,
+    PDWORD PropertyRegDataType, PBYTE PropertyBuffer, DWORD PropertyBufferSize, PDWORD RequiredSize)
+{
+    if (DeviceInfoData && DeviceInfoData->DevInst == kVirtualDevInst) {
+        const wchar_t* val = nullptr;
+        DWORD reg_type = REG_SZ;
+        DWORD bytes = 0;
+        if (Property == SPDRP_HARDWAREID) {
+            val = VirtualUsbHid::instance().is_edge()
+                      ? L"HID\\VID_054C&PID_0DF2&REV_0100&MI_03\0HID\\VID_054C&PID_0DF2&MI_03\0"
+                      : L"HID\\VID_054C&PID_0CE6&REV_0100&MI_03\0HID\\VID_054C&PID_0CE6&MI_03\0";
+            reg_type = REG_MULTI_SZ;
+            // Count double-NUL terminated length
+            const wchar_t* p = val;
+            while (*p) p += std::wcslen(p) + 1;
+            bytes = static_cast<DWORD>((p - val + 1) * sizeof(wchar_t));
+        } else if (Property == SPDRP_DEVICEDESC || Property == SPDRP_FRIENDLYNAME) {
+            val = VirtualUsbHid::instance().is_edge() ? L"DualSense Edge Wireless Controller"
+                                                      : L"DualSense Wireless Controller";
+            bytes = static_cast<DWORD>((std::wcslen(val) + 1) * sizeof(wchar_t));
+        } else if (Property == SPDRP_MFG) {
+            val = L"Sony Interactive Entertainment";
+            bytes = static_cast<DWORD>((std::wcslen(val) + 1) * sizeof(wchar_t));
+        } else if (Property == SPDRP_SERVICE) {
+            val = L"hidusb";
+            bytes = static_cast<DWORD>((std::wcslen(val) + 1) * sizeof(wchar_t));
+        } else if (Property == SPDRP_ENUMERATOR_NAME) {
+            val = L"HID";
+            bytes = static_cast<DWORD>((std::wcslen(val) + 1) * sizeof(wchar_t));
+        }
+        if (val) {
+            if (PropertyRegDataType) *PropertyRegDataType = reg_type;
+            if (RequiredSize) *RequiredSize = bytes;
+            if (!PropertyBuffer || PropertyBufferSize < bytes) {
+                SetLastError(ERROR_INSUFFICIENT_BUFFER);
+                return FALSE;
+            }
+            std::memcpy(PropertyBuffer, val, bytes);
+            log_remote(BPDS_LOG_HID, "SetupDiGetDeviceRegistryPropertyW(virtual, prop=%lu) -> OK", static_cast<unsigned long>(Property));
+            SetLastError(ERROR_SUCCESS);
+            return TRUE;
+        }
+        log_remote(BPDS_LOG_HID, "SetupDiGetDeviceRegistryPropertyW(virtual, prop=%lu) -> NOT_FOUND", static_cast<unsigned long>(Property));
+        SetLastError(ERROR_INVALID_DATA);
+        return FALSE;
+    }
+    return g_orig_setupdi_get_reg_prop_w
+               ? g_orig_setupdi_get_reg_prop_w(DeviceInfoSet, DeviceInfoData, Property, PropertyRegDataType,
+                                               PropertyBuffer, PropertyBufferSize, RequiredSize)
+               : SetupDiGetDeviceRegistryPropertyW(DeviceInfoSet, DeviceInfoData, Property, PropertyRegDataType,
+                                                   PropertyBuffer, PropertyBufferSize, RequiredSize);
+}
+
+HANDLE WINAPI hooked_CreateFileW(
+    LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode, LPSECURITY_ATTRIBUTES lpSec,
+    DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)
+{
+    if (VirtualUsbHid::is_virtual_path_w(lpFileName) ||
+        (VirtualUsbHid::instance().is_active() && VirtualUsbHid::is_real_wine_dualsense_path_w(lpFileName))) {
+        log_remote(BPDS_LOG_HID, "Intercepted CreateFileW DualSense path -> Virtual USB DualSense");
+        return VirtualUsbHid::instance().open_virtual_handle();
+    }
+    return g_orig_create_file_w
+               ? g_orig_create_file_w(lpFileName, dwDesiredAccess, dwShareMode, lpSec,
+                                      dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile)
+               : CreateFileW(lpFileName, dwDesiredAccess, dwShareMode, lpSec,
+                             dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+}
+
+HANDLE WINAPI hooked_CreateFileA(
+    LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode, LPSECURITY_ATTRIBUTES lpSec,
+    DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)
+{
+    if (VirtualUsbHid::is_virtual_path_a(lpFileName) ||
+        (VirtualUsbHid::instance().is_active() && lpFileName &&
+         (std::strstr(lpFileName, "054c") || std::strstr(lpFileName, "054C")) &&
+         (std::strstr(lpFileName, "0ce6") || std::strstr(lpFileName, "0CE6") ||
+          std::strstr(lpFileName, "0df2") || std::strstr(lpFileName, "0DF2")))) {
+        log_remote(BPDS_LOG_HID, "Intercepted CreateFileA DualSense path -> Virtual USB DualSense");
+        return VirtualUsbHid::instance().open_virtual_handle();
+    }
+    return g_orig_create_file_a
+               ? g_orig_create_file_a(lpFileName, dwDesiredAccess, dwShareMode, lpSec,
+                                      dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile)
+               : CreateFileA(lpFileName, dwDesiredAccess, dwShareMode, lpSec,
+                             dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+}
+
+BOOL WINAPI hooked_ReadFile(
+    HANDLE hFile, LPVOID lpBuffer, DWORD nNumberOfBytesToRead, LPDWORD lpNumberOfBytesRead, LPOVERLAPPED lpOverlapped)
+{
+    if (VirtualUsbHid::instance().is_virtual_handle(hFile)) {
+        return VirtualUsbHid::instance().read_input(hFile, lpBuffer, nNumberOfBytesToRead, lpNumberOfBytesRead, lpOverlapped);
+    }
+    return g_orig_read_file
+               ? g_orig_read_file(hFile, lpBuffer, nNumberOfBytesToRead, lpNumberOfBytesRead, lpOverlapped)
+               : ReadFile(hFile, lpBuffer, nNumberOfBytesToRead, lpNumberOfBytesRead, lpOverlapped);
+}
+
+BOOL WINAPI hooked_GetOverlappedResult(
+    HANDLE hFile, LPOVERLAPPED lpOverlapped, LPDWORD lpNumberOfBytesTransferred, BOOL bWait)
+{
+    if (VirtualUsbHid::instance().is_virtual_handle(hFile)) {
+        return VirtualUsbHid::instance().get_overlapped_result(hFile, lpOverlapped, lpNumberOfBytesTransferred);
+    }
+    return g_orig_get_overlapped
+               ? g_orig_get_overlapped(hFile, lpOverlapped, lpNumberOfBytesTransferred, bWait)
+               : GetOverlappedResult(hFile, lpOverlapped, lpNumberOfBytesTransferred, bWait);
+}
+
+BOOL WINAPI hooked_CancelIo(HANDLE hFile) {
+    if (VirtualUsbHid::instance().is_virtual_handle(hFile)) return TRUE;
+    return g_orig_cancel_io ? g_orig_cancel_io(hFile) : CancelIo(hFile);
+}
+
+BOOL WINAPI hooked_CancelIoEx(HANDLE hFile, LPOVERLAPPED lpOv) {
+    if (VirtualUsbHid::instance().is_virtual_handle(hFile)) return TRUE;
+    return g_orig_cancel_io_ex ? g_orig_cancel_io_ex(hFile, lpOv) : CancelIoEx(hFile, lpOv);
+}
+
+void patch_module_vhid_hooks(HMODULE mod, const wchar_t* label) {
+    if (!mod) return;
+    int cnt = 0;
+    cnt += patch_iat(mod, nullptr, "SetupDiGetClassDevsW", reinterpret_cast<void*>(&hooked_SetupDiGetClassDevsW), reinterpret_cast<void**>(&g_orig_setupdi_get_class_devs_w)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "SetupDiGetClassDevsA", reinterpret_cast<void*>(&hooked_SetupDiGetClassDevsA), reinterpret_cast<void**>(&g_orig_setupdi_get_class_devs_a)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "SetupDiEnumDeviceInterfaces", reinterpret_cast<void*>(&hooked_SetupDiEnumDeviceInterfaces), reinterpret_cast<void**>(&g_orig_setupdi_enum_if)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "SetupDiGetDeviceInterfaceDetailW", reinterpret_cast<void*>(&hooked_SetupDiGetDeviceInterfaceDetailW), reinterpret_cast<void**>(&g_orig_setupdi_detail_w)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "SetupDiGetDeviceInterfaceDetailA", reinterpret_cast<void*>(&hooked_SetupDiGetDeviceInterfaceDetailA), reinterpret_cast<void**>(&g_orig_setupdi_detail_a)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "SetupDiGetDevicePropertyW", reinterpret_cast<void*>(&hooked_SetupDiGetDevicePropertyW), reinterpret_cast<void**>(&g_orig_setupdi_get_prop_w)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "SetupDiGetDeviceInstanceIdW", reinterpret_cast<void*>(&hooked_SetupDiGetDeviceInstanceIdW), reinterpret_cast<void**>(&g_orig_setupdi_get_inst_id_w)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "SetupDiGetDeviceRegistryPropertyW", reinterpret_cast<void*>(&hooked_SetupDiGetDeviceRegistryPropertyW), reinterpret_cast<void**>(&g_orig_setupdi_get_reg_prop_w)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "SetupDiEnumDeviceInfo", reinterpret_cast<void*>(&hooked_SetupDiEnumDeviceInfo), reinterpret_cast<void**>(&g_orig_setupdi_enum_dev_info)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "DirectInput8Create", reinterpret_cast<void*>(&hooked_DirectInput8Create), reinterpret_cast<void**>(&g_orig_dinput8_create)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "RegisterRawInputDevices", reinterpret_cast<void*>(&hooked_RegisterRawInputDevices), reinterpret_cast<void**>(&g_orig_reg_raw_input)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "RoGetActivationFactory", reinterpret_cast<void*>(&hooked_RoGetActivationFactory), reinterpret_cast<void**>(&g_orig_ro_get_act_factory)) ? 1 : 0;
+    cnt += patch_iat_ordinal(mod, "XINPUT1_4.dll", 2, reinterpret_cast<void*>(&hooked_XInputGetState), reinterpret_cast<void**>(&g_orig_xinput_get_state)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "SetupDiDestroyDeviceInfoList", reinterpret_cast<void*>(&hooked_SetupDiDestroyDeviceInfoList), reinterpret_cast<void**>(&g_orig_setupdi_destroy)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "CreateFileW", reinterpret_cast<void*>(&hooked_CreateFileW), reinterpret_cast<void**>(&g_orig_create_file_w)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "CreateFileA", reinterpret_cast<void*>(&hooked_CreateFileA), reinterpret_cast<void**>(&g_orig_create_file_a)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "ReadFile", reinterpret_cast<void*>(&hooked_ReadFile), reinterpret_cast<void**>(&g_orig_read_file)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "GetOverlappedResult", reinterpret_cast<void*>(&hooked_GetOverlappedResult), reinterpret_cast<void**>(&g_orig_get_overlapped)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "CancelIo", reinterpret_cast<void*>(&hooked_CancelIo), reinterpret_cast<void**>(&g_orig_cancel_io)) ? 1 : 0;
+    cnt += patch_iat(mod, nullptr, "CancelIoEx", reinterpret_cast<void*>(&hooked_CancelIoEx), reinterpret_cast<void**>(&g_orig_cancel_io_ex)) ? 1 : 0;
+    if (cnt > 0) {
+        log_remote(BPDS_LOG_HID, "Patched Virtual USB HID IAT in %ls (%d hooks)", label ? label : L"module", cnt);
+    }
+}
+
 void patch_module_com_hooks(HMODULE mod, const wchar_t* label) {
     if (!mod) return;
     bool c1 = patch_iat(mod, nullptr, "CoCreateInstance",
@@ -703,6 +1210,7 @@ void CALLBACK on_dll_loaded(ULONG reason, const void* data, PVOID) {
         std::wstring full(info->FullDllName->Buffer, info->FullDllName->Length / sizeof(wchar_t));
         if (!is_system_dll_path(full.c_str()) && _wcsicmp(name.c_str(), L"bpds_core.dll") != 0) {
             patch_module_com_hooks(mod, name.c_str());
+            patch_module_vhid_hooks(mod, name.c_str());
         }
     }
 }
@@ -720,8 +1228,11 @@ void install_core_hooks() {
     WideCharToMultiByte(CP_UTF8, 0, wname, -1, g_exe_name, sizeof(g_exe_name), nullptr, nullptr);
 
     query_hello_sync();
-    log_remote(BPDS_LOG_IPC, "bpds_core attached to %s (PID %u, connected=%d, transport=%u)",
-               g_exe_name, g_pid, g_connected.load() ? 1 : 0, g_transport.load());
+    log_remote(BPDS_LOG_IPC, "bpds_core attached to %s (PID %u, connected=%d, transport=%u, wgi=%p, di8=%p, xi=%p)",
+               g_exe_name, g_pid, g_connected.load() ? 1 : 0, g_transport.load(),
+               GetModuleHandleW(L"windows.gaming.input.dll"),
+               GetModuleHandleW(L"dinput8.dll"),
+               GetModuleHandleW(L"xinput1_4.dll"));
 
     HMODULE exe = GetModuleHandleW(nullptr);
     patch_iat(exe, nullptr, "GetProcAddress",
@@ -734,11 +1245,13 @@ void install_core_hooks() {
               reinterpret_cast<void*>(&hooked_CloseHandle),
               reinterpret_cast<void**>(&g_orig_close_handle));
     patch_module_com_hooks(exe, L"main-exe");
+    patch_module_vhid_hooks(exe, L"main-exe");
 
     // Also patch already-loaded libScePad.dll if present
     if (HMODULE sce = GetModuleHandleW(L"libScePad.dll")) {
         hook_lib_sce_pad(sce);
     }
+    steam_input::try_hook();
     if (HMODULE sdl2 = GetModuleHandleW(L"SDL2.dll")) {
         patch_iat(sdl2, nullptr, "WriteFile",
                   reinterpret_cast<void*>(&hooked_GenericWriteFile),
@@ -763,6 +1276,7 @@ void install_core_hooks() {
         while (true) {
             Sleep(400);
             query_hello_sync();
+            steam_input::try_hook();
         }
     }).detach();
 }
@@ -798,6 +1312,11 @@ void log_remote(uint32_t category, const char* fmt, ...) {
 bool is_controller_connected()   { return g_connected.load(std::memory_order_acquire); }
 bool is_usb_audio_managed()      { return g_usb_audio_managed.load(std::memory_order_acquire); }
 bool is_usb_direct_passthrough() { return g_usb_direct_passthrough.load(std::memory_order_acquire); }
+uint8_t get_virtual_hid_mode()   { return g_virtual_hid_mode.load(std::memory_order_acquire); }
+bool is_lib_sce_pad_loaded()     { return g_lib_sce_pad_loaded.load(std::memory_order_acquire); }
+void send_hid_output(const void* buf, ULONG len, uint8_t source_api) {
+    send_hid_output_udp(buf, static_cast<size_t>(len), source_api);
+}
 
 void get_container_guid(GUID* out_guid) {
     if (!out_guid) return;
@@ -860,11 +1379,21 @@ void WINAPI bpds_core_on_hid_get_attributes(HANDLE hid_handle, uint16_t vid, uin
             bpds_win::log_remote(BPDS_LOG_HID, "Tracked DualSense HID handle %p (VID=%04x PID=%04x)",
                                  hid_handle, vid, pid);
         }
+        bpds_win::VirtualUsbHid::instance().adopt_handle(hid_handle, pid == DS5_EDGE_PRODUCT_ID);
+    } else {
+        // Handle was closed & reused by Wine for a non-DualSense device (e.g. Mouse/Keyboard) -> unadopt!
+        bpds_win::VirtualUsbHid::instance().unadopt_handle(hid_handle);
+        std::lock_guard<std::mutex> lk(bpds_win::g_hid_handles_mu);
+        bpds_win::g_ds5_hid_handles.erase(hid_handle);
     }
 }
 
 BOOL WINAPI bpds_core_on_hid_set_output_report(HANDLE hid_handle, const void* buf, ULONG len) {
     bpds_core_ensure_init();
+    if (bpds_win::VirtualUsbHid::instance().is_virtual_handle(hid_handle)) {
+        bpds_win::send_hid_output(buf, len, 2 /* Virtual USB HidD_SetOutputReport */);
+        return TRUE;
+    }
     if (!bpds_win::g_connected.load(std::memory_order_acquire)) return FALSE;
     if (!bpds_win::is_dualsense_output_report(buf, len)) return FALSE;
     // In wired direct 0-hop mode, let USB 0x02 pass straight through real HidD_SetOutputReport!
@@ -891,6 +1420,51 @@ HRESULT WINAPI bpds_core_wrap_mmdev_enumerator(void* raw_enum, void** out_wrappe
     *out_wrapped = static_cast<IMMDeviceEnumerator*>(new bpds_win::WrappedMMDeviceEnumerator(real_e));
     bpds_win::log_remote(BPDS_LOG_WASAPI, "Wrapped MMDeviceEnumerator (%p) via mmdevapi!DllGetClassObject", raw_enum);
     return S_OK;
+}
+
+BOOL WINAPI bpds_core_vhid_is_handle(HANDLE hid_handle) {
+    bpds_core_ensure_init();
+    return bpds_win::VirtualUsbHid::instance().is_virtual_handle(hid_handle) ? TRUE : FALSE;
+}
+
+BOOL WINAPI bpds_core_vhid_is_preparsed(void* ppd) {
+    return bpds_win::VirtualUsbHid::instance().is_virtual_preparsed(ppd) ? TRUE : FALSE;
+}
+
+BOOLEAN WINAPI bpds_core_vhid_get_attributes(HANDLE hid_handle, void* out_attr) {
+    return bpds_win::VirtualUsbHid::instance().get_attributes(
+        hid_handle, reinterpret_cast<bpds_win::BPDS_HIDD_ATTRIBUTES*>(out_attr));
+}
+
+BOOLEAN WINAPI bpds_core_vhid_get_preparsed(HANDLE hid_handle, void** out_ppd) {
+    return bpds_win::VirtualUsbHid::instance().get_preparsed_data(hid_handle, out_ppd);
+}
+
+BOOLEAN WINAPI bpds_core_vhid_free_preparsed(void* ppd) {
+    return bpds_win::VirtualUsbHid::instance().free_preparsed_data(ppd);
+}
+
+LONG WINAPI bpds_core_vhid_get_caps(void* ppd, void* out_caps) {
+    return bpds_win::VirtualUsbHid::instance().get_caps(
+        ppd, reinterpret_cast<bpds_win::BPDS_HIDP_CAPS*>(out_caps));
+}
+
+BOOLEAN WINAPI bpds_core_vhid_get_feature(HANDLE hid_handle, PVOID buf, ULONG len) {
+    return bpds_win::VirtualUsbHid::instance().get_feature(hid_handle, buf, len);
+}
+
+BOOLEAN WINAPI bpds_core_vhid_set_feature(HANDLE hid_handle, PVOID buf, ULONG len) {
+    return bpds_win::VirtualUsbHid::instance().set_feature(hid_handle, buf, len);
+}
+
+BOOLEAN WINAPI bpds_core_vhid_get_input_report(HANDLE hid_handle, PVOID buf, ULONG len) {
+    return bpds_win::VirtualUsbHid::instance().get_input_report(hid_handle, buf, len);
+}
+
+BOOLEAN WINAPI bpds_core_vhid_get_string(HANDLE hid_handle, int kind, PVOID buf, ULONG len) {
+    if (kind == 0) return bpds_win::VirtualUsbHid::instance().get_manufacturer_string(hid_handle, buf, len);
+    if (kind == 1) return bpds_win::VirtualUsbHid::instance().get_product_string(hid_handle, buf, len);
+    return bpds_win::VirtualUsbHid::instance().get_serial_string(hid_handle, buf, len);
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {

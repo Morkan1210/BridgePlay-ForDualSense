@@ -33,6 +33,13 @@ enum BpdsTransport : uint8_t {
     BPDS_TRANSPORT_BT_HID   = 3, // Wireless BT Tier-2 (IOHID 0x32 46.9Hz HD haptics + 0x31 preamp)
 };
 
+// Virtual USB HID mode propagated in BpdsMsgStatus.hdr.flags (bits 0..1)
+enum BpdsVirtualHidMode : uint8_t {
+    BPDS_VHID_OFF  = 0, // Disabled (v1.0 behavior)
+    BPDS_VHID_AUTO = 1, // Active for non-libScePad games, passive when libScePad.dll is present
+    BPDS_VHID_ON   = 2, // Always active
+};
+
 // Audio 4ch Packet Channel Flags
 enum BpdsAudioFlags : uint8_t {
     BPDS_AUDIO_AUTO     = 0x00u,

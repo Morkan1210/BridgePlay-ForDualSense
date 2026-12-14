@@ -31,10 +31,11 @@ struct Config {
     uint8_t         speaker_preamp    = 4;    // 0..7 (audio_control2 preamp boost; 4 = clear PS5-like DS5 speaker loudness)
     float           haptics_gain      = 1.0f; // 0.0..2.0
     uint8_t         trigger_reduction = 0;    // 0..7 (0 = 100% full trigger motor force)
-    UsbAudioMode    usb_audio_mode    = UsbAudioMode::Direct;
-    BtTransportPref bt_transport      = BtTransportPref::HID;
-    BtSpeakerMode   bt_speaker_mode   = BtSpeakerMode::BtExperimental; // 0x33 100% HD Haptics + Hybrid Fullband Mono DS5 Speaker
-    std::string     speaker_output_device = "default"; // "default" (Mac default speaker) or named CoreAudio output device
+    UsbAudioMode       usb_audio_mode    = UsbAudioMode::Direct;
+    BtTransportPref    bt_transport      = BtTransportPref::HID;
+    BtSpeakerMode      bt_speaker_mode   = BtSpeakerMode::BtExperimental; // 0x33 100% HD Haptics + Hybrid Fullband Mono DS5 Speaker
+    BpdsVirtualHidMode virtual_usb_hid   = BPDS_VHID_AUTO; // auto = active for non-libScePad games (e.g. MHWilds), passive for libScePad
+    std::string        speaker_output_device = "default"; // "default" (Mac default speaker) or named CoreAudio output device
     bool            bt_mic_mute       = true; // mute BT mic (0xFE) to prevent 0xD4 input flood
     bool            debug_logging     = false; // DEFAULT OFF!
     uint32_t        debug_categories  = BPDS_LOG_ALL;
@@ -50,6 +51,7 @@ struct ConfigManager {
     static const char* usb_audio_mode_str(UsbAudioMode m);
     static const char* bt_transport_str(BtTransportPref p);
     static const char* bt_speaker_mode_str(BtSpeakerMode m);
+    static const char* virtual_hid_mode_str(BpdsVirtualHidMode m);
 };
 
 } // namespace bpds

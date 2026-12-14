@@ -1026,8 +1026,12 @@ void BtTransport::send_audio_init() {
     const bool bt_spk_hw_active = g_bt.l2cap_active || (cfg.bt_speaker_mode == BtSpeakerMode::BtExperimental);
     const uint8_t eff_spk_vol = bt_spk_hw_active ? cfg.speaker_volume : 0u;
     const uint8_t eff_preamp  = bt_spk_hw_active ? cfg.speaker_preamp : 0u;
+    // Preserve bit 1 (0x02 = motor rumble select) when caller explicitly sends legacy rumble (0x03)
+    // and no 4ch voice-coil audio haptics stream is active; otherwise keep voice-coil haptics enabled!
+    const bool audio_hap_active = ctx_ && (ctx_->metrics.hap_nz_blocks.load(std::memory_order_relaxed) > 0);
+    const bool keep_audio_hap = audio_hap_active || ((sony47[0] & 0x03u) != 0x03u);
     ds5_apply_audio_preamp_47(sony47, path, eff_spk_vol, 0x7Fu, eff_preamp,
-                              cfg.trigger_reduction, cfg.bt_mic_mute, true);
+                              cfg.trigger_reduction, cfg.bt_mic_mute, keep_audio_hap);
     send_common47(sony47, true);
     BPDS_LOG(BPDS_LOG_BT, "BT 0x31 audio/preamp init sent (btSpkHw=%d vol=%u preamp=%u micMute=%d)",
              bt_spk_hw_active ? 1 : 0, eff_spk_vol, eff_preamp, cfg.bt_mic_mute ? 1 : 0);
@@ -1082,8 +1086,12 @@ bool BtTransport::send_common47(const uint8_t in47[47], bool force_send) {
     const bool bt_spk_hw_active = g_bt.l2cap_active || (cfg.bt_speaker_mode == BtSpeakerMode::BtExperimental);
     const uint8_t eff_spk_vol = bt_spk_hw_active ? cfg.speaker_volume : 0u;
     const uint8_t eff_preamp  = bt_spk_hw_active ? cfg.speaker_preamp : 0u;
+    // Preserve bit 1 (0x02 = motor rumble select) when caller explicitly sends legacy rumble (0x03)
+    // and no 4ch voice-coil audio haptics stream is active; otherwise keep voice-coil haptics enabled!
+    const bool audio_hap_active = ctx_ && (ctx_->metrics.hap_nz_blocks.load(std::memory_order_relaxed) > 0);
+    const bool keep_audio_hap = audio_hap_active || ((sony47[0] & 0x03u) != 0x03u);
     ds5_apply_audio_preamp_47(sony47, path, eff_spk_vol, 0x7Fu, eff_preamp,
-                              cfg.trigger_reduction, cfg.bt_mic_mute, true);
+                              cfg.trigger_reduction, cfg.bt_mic_mute, keep_audio_hap);
 
     const bool trig_active = (g_bt.has_right_trig && ds5_is_trigger_active_mode(g_bt.cached_right_trig[0])) ||
                              (g_bt.has_left_trig && ds5_is_trigger_active_mode(g_bt.cached_left_trig[0]));

@@ -7,12 +7,17 @@
 
 #include "daemon/daemon_state.hpp"
 #include "daemon/logger.hpp"
+#include "protocol/bpds_hid_shm.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <fcntl.h>
 #include <mutex>
 #include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -34,9 +39,125 @@ struct DevMgrImpl {
     DaemonContext* ctx = nullptr;
     AudioObjectPropertyListenerBlock ca_listener = nil;
     AudioObjectPropertyListenerBlock ca_default_listener = nil;
+    int shm_fd = -1;
+    BpdsHidShm* shm = nullptr;
+    std::mutex shm_mu;
 };
 
 DevMgrImpl g_mgr;
+
+void shm_init() {
+    std::lock_guard<std::mutex> lk(g_mgr.shm_mu);
+    if (g_mgr.shm) return;
+    int fd = ::open(BPDS_HID_SHM_PATH, O_CREAT | O_RDWR, 0666);
+    if (fd < 0) return;
+    ::fchmod(fd, 0666);
+    if (::ftruncate(fd, static_cast<off_t>(sizeof(BpdsHidShm))) != 0) {
+        ::close(fd);
+        return;
+    }
+    void* ptr = ::mmap(nullptr, sizeof(BpdsHidShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+        ::close(fd);
+        return;
+    }
+    auto* s = reinterpret_cast<BpdsHidShm*>(ptr);
+    std::memset(s, 0, sizeof(BpdsHidShm));
+    s->usb_input[0] = 0x01u;
+    s->usb_input[1] = 0x80u; // LX center
+    s->usb_input[2] = 0x80u; // LY center
+    s->usb_input[3] = 0x80u; // RX center
+    s->usb_input[4] = 0x80u; // RY center
+    s->usb_input[8] = 0x08u; // D-pad neutral
+    std::memcpy(s->container_guid, kCanonicalContainerGuid, 16);
+    // Provide valid neutral fallback Feature 0x05 calibration until hardware read succeeds
+    s->feat_05_calib[0] = 0x05u;
+    s->feat_05_calib[13] = 0x20u; s->feat_05_calib[14] = 0x00u;
+    s->feat_05_calib[15] = 0xE0u; s->feat_05_calib[16] = 0xFFu;
+    s->feat_05_calib[17] = 0x20u; s->feat_05_calib[18] = 0x00u;
+    s->feat_05_calib[19] = 0xE0u; s->feat_05_calib[20] = 0xFFu;
+    s->feat_05_calib[21] = 0x20u; s->feat_05_calib[22] = 0x00u;
+    s->feat_05_calib[23] = 0xE0u; s->feat_05_calib[24] = 0xFFu;
+    s->feature_mask = BPDS_FEAT_HAS_05_CALIB;
+    __atomic_store_n(&s->version, BPDS_HID_SHM_VERSION, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->magic, BPDS_HID_SHM_MAGIC, __ATOMIC_RELEASE);
+    g_mgr.shm_fd = fd;
+    g_mgr.shm = s;
+}
+
+void shm_shutdown() {
+    std::lock_guard<std::mutex> lk(g_mgr.shm_mu);
+    if (g_mgr.shm) {
+        uint32_t seq = __atomic_load_n(&g_mgr.shm->seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_mgr.shm->seq, seq + 1u, __ATOMIC_RELEASE);
+        g_mgr.shm->connected = 0;
+        g_mgr.shm->transport = BPDS_TRANSPORT_NONE;
+        __atomic_store_n(&g_mgr.shm->seq, seq + 2u, __ATOMIC_RELEASE);
+        ::munmap(g_mgr.shm, sizeof(BpdsHidShm));
+        g_mgr.shm = nullptr;
+    }
+    if (g_mgr.shm_fd >= 0) {
+        ::close(g_mgr.shm_fd);
+        g_mgr.shm_fd = -1;
+    }
+}
+
+void shm_cache_features(IOHIDDeviceRef dev) {
+    if (!dev || !g_mgr.shm) return;
+    uint8_t f05[64]{}; CFIndex l05 = sizeof(f05);
+    bool ok05 = (IOHIDDeviceGetReport(dev, kIOHIDReportTypeFeature, 0x05, f05, &l05) == kIOReturnSuccess && l05 >= 41);
+    uint8_t f09[32]{}; CFIndex l09 = sizeof(f09);
+    bool ok09 = (IOHIDDeviceGetReport(dev, kIOHIDReportTypeFeature, 0x09, f09, &l09) == kIOReturnSuccess && l09 >= 20);
+    uint8_t f20[64]{}; CFIndex l20 = sizeof(f20);
+    bool ok20 = (IOHIDDeviceGetReport(dev, kIOHIDReportTypeFeature, 0x20, f20, &l20) == kIOReturnSuccess && l20 >= 64);
+
+    std::lock_guard<std::mutex> lk(g_mgr.shm_mu);
+    if (!g_mgr.shm) return;
+    uint32_t seq = __atomic_load_n(&g_mgr.shm->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mgr.shm->seq, seq + 1u, __ATOMIC_RELEASE);
+    if (ok05) {
+        std::memcpy(g_mgr.shm->feat_05_calib, f05, 41);
+        g_mgr.shm->feature_mask |= BPDS_FEAT_HAS_05_CALIB;
+    }
+    if (ok09) {
+        std::memcpy(g_mgr.shm->feat_09_mac, f09, 20);
+        g_mgr.shm->feature_mask |= BPDS_FEAT_HAS_09_MAC;
+    }
+    if (ok20) {
+        std::memcpy(g_mgr.shm->feat_20_fw, f20, 64);
+        g_mgr.shm->feature_mask |= BPDS_FEAT_HAS_20_FW;
+    }
+    __atomic_store_n(&g_mgr.shm->seq, seq + 2u, __ATOMIC_RELEASE);
+    BPDS_LOG(BPDS_LOG_HID, "Cached SHM feature reports: 0x05=%d 0x09=%d 0x20=%d",
+             ok05 ? 1 : 0, ok09 ? 1 : 0, ok20 ? 1 : 0);
+}
+
+void shm_publish_state(uint8_t transport, bool is_edge) {
+    std::lock_guard<std::mutex> lk(g_mgr.shm_mu);
+    if (!g_mgr.shm) return;
+    uint32_t seq = __atomic_load_n(&g_mgr.shm->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mgr.shm->seq, seq + 1u, __ATOMIC_RELEASE);
+    g_mgr.shm->connected = (transport != BPDS_TRANSPORT_NONE) ? 1u : 0u;
+    g_mgr.shm->is_edge = is_edge ? 1u : 0u;
+    g_mgr.shm->transport = transport;
+    __atomic_store_n(&g_mgr.shm->seq, seq + 2u, __ATOMIC_RELEASE);
+}
+
+void shm_publish_input(const uint8_t usb64[64], DaemonContext* ctx) {
+    if (!g_mgr.shm) return;
+    uint64_t ts_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    std::lock_guard<std::mutex> lk(g_mgr.shm_mu);
+    if (!g_mgr.shm) return;
+    uint32_t seq = __atomic_load_n(&g_mgr.shm->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mgr.shm->seq, seq + 1u, __ATOMIC_RELEASE);
+    std::memcpy(g_mgr.shm->usb_input, usb64, 64);
+    g_mgr.shm->input_timestamp_us = ts_us;
+    g_mgr.shm->input_counter += 1u;
+    __atomic_store_n(&g_mgr.shm->seq, seq + 2u, __ATOMIC_RELEASE);
+    if (ctx) ctx->metrics.shm_inputs.fetch_add(1, std::memory_order_relaxed);
+}
 
 std::string cf_to_str(CFTypeRef ref) {
     if (!ref || CFGetTypeID(ref) != CFStringGetTypeID()) return {};
@@ -62,10 +183,16 @@ std::string to_lower(std::string s) {
 void on_input_report(void* context, IOReturn result, void* /*sender*/,
                      IOHIDReportType /*type*/, uint32_t /*reportID*/, uint8_t* report, CFIndex reportLength)
 {
-    if (result != kIOReturnSuccess || !report || reportLength < 56) return;
+    if (result != kIOReturnSuccess || !report || reportLength < 10) return;
     auto* ctx = reinterpret_cast<DaemonContext*>(context);
     if (!ctx) return;
 
+    uint8_t usb64[64];
+    if (ds5_normalize_input_to_usb01(report, static_cast<size_t>(reportLength), usb64)) {
+        shm_publish_input(usb64, ctx);
+    }
+
+    if (reportLength < 56) return;
     Ds5InputParsed parsed = ds5_parse_input_report(report, static_cast<size_t>(reportLength));
     if (!parsed.valid) return;
 
@@ -118,6 +245,7 @@ void handle_attach(IOHIDDeviceRef dev) {
 
     IOHIDDeviceRegisterInputReportCallback(dev, buf_ptr, static_cast<CFIndex>(buf_sz), on_input_report, g_mgr.ctx);
     IOHIDDeviceScheduleWithRunLoop(dev, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+    shm_cache_features(dev);
 
     if (is_usb) {
         UsbHidTransport::instance().attach(dev, is_edge);
@@ -175,6 +303,7 @@ void DeviceManager::init(DaemonContext* ctx) {
 }
 
 void DeviceManager::start() {
+    shm_init();
     IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
     if (!mgr) return;
 
@@ -276,6 +405,7 @@ void DeviceManager::stop() {
         CFRelease(g_mgr.mgr);
         g_mgr.mgr = nullptr;
     }
+    shm_shutdown();
 }
 
 void DeviceManager::refresh_active_transport() {
@@ -310,6 +440,7 @@ void DeviceManager::refresh_active_transport() {
     }
 
     ctx_->is_edge.store(edge, std::memory_order_release);
+    shm_publish_state(next, edge);
     uint8_t prev = ctx_->active_transport.exchange(next, std::memory_order_acq_rel);
     if (prev != next) {
         const char* names[] = {"NONE", "USB", "BT_L2CAP", "BT_HID"};
