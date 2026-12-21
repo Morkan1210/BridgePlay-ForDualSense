@@ -108,6 +108,18 @@ bpds log off                               # Detailed daily logging (OFF by defa
 
 ---
 
+## Menu-bar app (optional)
+
+A small SwiftUI menu-bar app shows the controller, transport, battery and current haptics/trigger settings, and offers the `test-*` actions. If your daemon has `bpds profile` support it also lists profiles for one-click switching. It only talks to the running daemon over its control socket, so it needs nothing beyond the Xcode Command Line Tools.
+
+```bash
+./app/build-app.sh                       # builds build/app/BridgePlayMenu.app and runs its parser tests
+open build/app/BridgePlayMenu.app
+build/app/BridgePlayMenu.app/Contents/MacOS/BridgePlayMenu --dump-status   # headless check
+```
+
+The app is ad-hoc signed and unnotarized, so build it locally rather than downloading it. It hides the Dock icon (`LSUIElement`); quit it from its own menu. Start-at-login is not set up yet.
+
 ## Clean Uninstall
 
 ```bash
