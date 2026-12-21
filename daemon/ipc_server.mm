@@ -4,7 +4,9 @@
 #include "daemon/logger.hpp"
 
 #include <arpa/inet.h>
+#include <launch.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -12,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <string>
@@ -24,6 +27,8 @@ namespace {
 struct IpcImpl {
     int udp_fd = -1;
     int ctrl_fd = -1;
+    bool udp_from_launchd = false;
+    bool ctrl_from_launchd = false;
     std::thread udp_thr;
     std::thread ctrl_thr;
     std::thread metrics_thr;
@@ -268,36 +273,54 @@ std::string handle_ctrl_command(DaemonContext* ctx, const std::string& raw_cmd) 
 }
 
 void udp_loop(DaemonContext* ctx) {
-    g_ipc.udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (g_ipc.udp_fd < 0) {
-        Logger::instance().critical("Failed to create UDP socket");
-        return;
-    }
-    int reuse = 1;
-    setsockopt(g_ipc.udp_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-    int rcvbuf = 524288;
-    setsockopt(g_ipc.udp_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+        g_ipc.udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (g_ipc.udp_fd < 0) {
+            Logger::instance().critical("Failed to create UDP socket");
+            return;
+        }
+        int reuse = 1;
+        setsockopt(g_ipc.udp_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        int rcvbuf = 524288;
+        setsockopt(g_ipc.udp_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(BPDS_IPC_UDP_PORT);
-    if (bind(g_ipc.udp_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        Logger::instance().critical("Failed to bind UDP 127.0.0.1:%u", BPDS_IPC_UDP_PORT);
-        close(g_ipc.udp_fd);
-        g_ipc.udp_fd = -1;
-        return;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(BPDS_IPC_UDP_PORT);
+        if (bind(g_ipc.udp_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            Logger::instance().critical("Failed to bind UDP 127.0.0.1:%u", BPDS_IPC_UDP_PORT);
+            close(g_ipc.udp_fd);
+            g_ipc.udp_fd = -1;
+            return;
+        }
+        Logger::instance().critical("UDP IPC listening on 127.0.0.1:%u", BPDS_IPC_UDP_PORT);
+    } else {
+        int rcvbuf = 524288;
+        setsockopt(g_ipc.udp_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+        Logger::instance().critical("UDP IPC inherited from launchd on 127.0.0.1:%u", BPDS_IPC_UDP_PORT);
     }
-    Logger::instance().critical("UDP IPC listening on 127.0.0.1:%u", BPDS_IPC_UDP_PORT);
 
     uint8_t buf[8192];
     while (!g_ipc.stop.load(std::memory_order_acquire) && ctx->running.load(std::memory_order_acquire)) {
+        struct pollfd pfd{};
+        pfd.fd = g_ipc.udp_fd;
+        pfd.events = POLLIN;
+        int prc = poll(&pfd, 1, 200);
+        if (prc <= 0) continue;
+        if (!(pfd.revents & POLLIN)) continue;
+
         sockaddr_in peer{};
         socklen_t plen = sizeof(peer);
         ssize_t n = recvfrom(g_ipc.udp_fd, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&peer), &plen);
         if (n < static_cast<ssize_t>(sizeof(BpdsHeader))) continue;
         auto* hdr = reinterpret_cast<const BpdsHeader*>(buf);
         if (hdr->magic != BPDS_IPC_MAGIC) continue;
+
+        if (hdr->type != BPDS_MSG_GOODBYE) {
+            ctx->last_ipc_activity_ms.store(steady_now_ms(), std::memory_order_release);
+            ctx->last_goodbye_ms.store(0, std::memory_order_release);
+        }
 
         switch (hdr->type) {
             case BPDS_MSG_HELLO: {
@@ -383,6 +406,7 @@ void udp_loop(DaemonContext* ctx) {
                 break;
             }
             case BPDS_MSG_GOODBYE: {
+                ctx->last_goodbye_ms.store(steady_now_ms(), std::memory_order_release);
                 BPDS_LOG(BPDS_LOG_IPC, "Win64 game sent GOODBYE");
                 break;
             }
@@ -393,23 +417,36 @@ void udp_loop(DaemonContext* ctx) {
 }
 
 void ctrl_socket_loop(DaemonContext* ctx) {
-    unlink(BPDS_CTRL_SOCK_PATH);
-    g_ipc.ctrl_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (g_ipc.ctrl_fd < 0) return;
+    if (g_ipc.ctrl_fd < 0) {
+        unlink(BPDS_CTRL_SOCK_PATH);
+        g_ipc.ctrl_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (g_ipc.ctrl_fd < 0) return;
 
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    std::strncpy(addr.sun_path, BPDS_CTRL_SOCK_PATH, sizeof(addr.sun_path) - 1);
-    if (bind(g_ipc.ctrl_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        close(g_ipc.ctrl_fd);
-        g_ipc.ctrl_fd = -1;
-        return;
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, BPDS_CTRL_SOCK_PATH, sizeof(addr.sun_path) - 1);
+        if (bind(g_ipc.ctrl_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            close(g_ipc.ctrl_fd);
+            g_ipc.ctrl_fd = -1;
+            return;
+        }
+        listen(g_ipc.ctrl_fd, 8);
+    } else {
+        Logger::instance().critical("Control Unix socket inherited from launchd (%s)", BPDS_CTRL_SOCK_PATH);
     }
-    listen(g_ipc.ctrl_fd, 8);
 
     while (!g_ipc.stop.load(std::memory_order_acquire) && ctx->running.load(std::memory_order_acquire)) {
+        struct pollfd pfd{};
+        pfd.fd = g_ipc.ctrl_fd;
+        pfd.events = POLLIN;
+        int prc = poll(&pfd, 1, 200);
+        if (prc <= 0) continue;
+        if (!(pfd.revents & POLLIN)) continue;
+
         int cfd = accept(g_ipc.ctrl_fd, nullptr, nullptr);
         if (cfd < 0) continue;
+        ctx->last_ipc_activity_ms.store(steady_now_ms(), std::memory_order_release);
+        ctx->last_goodbye_ms.store(0, std::memory_order_release);
         char req[1024]{};
         ssize_t r = read(cfd, req, sizeof(req) - 1);
         if (r > 0) {
@@ -419,7 +456,9 @@ void ctrl_socket_loop(DaemonContext* ctx) {
         }
         close(cfd);
     }
-    unlink(BPDS_CTRL_SOCK_PATH);
+    if (!g_ipc.ctrl_from_launchd) {
+        unlink(BPDS_CTRL_SOCK_PATH);
+    }
 }
 
 void metrics_loop(DaemonContext* ctx) {
@@ -492,6 +531,8 @@ void rumble_bridge_loop(DaemonContext* ctx) {
                     int n = std::fscanf(fp, "%u %u %u %llu", &l, &r, &ms, &seq);
                     std::fclose(fp);
                     if (n >= 3 && (n < 4 || seq != last_seq)) {
+                        ctx->last_ipc_activity_ms.store(now, std::memory_order_release);
+                        ctx->last_goodbye_ms.store(0, std::memory_order_release);
                         if (n >= 4) last_seq = seq;
                         if (l > 255) l = 255;
                         if (r > 255) r = 255;
@@ -526,6 +567,33 @@ void IpcServer::init(DaemonContext* ctx) {
 
 void IpcServer::start() {
     g_ipc.stop.store(false, std::memory_order_release);
+    g_ipc.udp_fd = -1;
+    g_ipc.ctrl_fd = -1;
+    g_ipc.udp_from_launchd = false;
+    g_ipc.ctrl_from_launchd = false;
+
+    int* fds = nullptr;
+    size_t cnt = 0;
+    if (launch_activate_socket("BpdsUdp", &fds, &cnt) == 0 && cnt > 0 && fds) {
+        g_ipc.udp_fd = fds[0];
+        for (size_t i = 1; i < cnt; ++i) close(fds[i]);
+        free(fds);
+        g_ipc.udp_from_launchd = true;
+    }
+    fds = nullptr;
+    cnt = 0;
+    if (launch_activate_socket("BpdsCtrl", &fds, &cnt) == 0 && cnt > 0 && fds) {
+        g_ipc.ctrl_fd = fds[0];
+        for (size_t i = 1; i < cnt; ++i) close(fds[i]);
+        free(fds);
+        g_ipc.ctrl_from_launchd = true;
+    }
+
+    ctx_->launchd_socket_activated.store(
+        g_ipc.udp_from_launchd || g_ipc.ctrl_from_launchd,
+        std::memory_order_release);
+    ctx_->last_ipc_activity_ms.store(steady_now_ms(), std::memory_order_release);
+
     g_ipc.udp_thr = std::thread(udp_loop, ctx_);
     g_ipc.ctrl_thr = std::thread(ctrl_socket_loop, ctx_);
     g_ipc.metrics_thr = std::thread(metrics_loop, ctx_);
@@ -534,12 +602,13 @@ void IpcServer::start() {
 
 void IpcServer::stop() {
     g_ipc.stop.store(true, std::memory_order_release);
-    if (g_ipc.udp_fd >= 0) { shutdown(g_ipc.udp_fd, SHUT_RDWR); close(g_ipc.udp_fd); g_ipc.udp_fd = -1; }
-    if (g_ipc.ctrl_fd >= 0) { shutdown(g_ipc.ctrl_fd, SHUT_RDWR); close(g_ipc.ctrl_fd); g_ipc.ctrl_fd = -1; }
     if (g_ipc.udp_thr.joinable()) g_ipc.udp_thr.join();
     if (g_ipc.ctrl_thr.joinable()) g_ipc.ctrl_thr.join();
     if (g_ipc.metrics_thr.joinable()) g_ipc.metrics_thr.join();
     if (g_ipc.rumble_thr.joinable()) g_ipc.rumble_thr.join();
+    // Never call shutdown() on launchd-inherited sockets (closing our fd preserves launchd's listener).
+    if (g_ipc.udp_fd >= 0) { close(g_ipc.udp_fd); g_ipc.udp_fd = -1; }
+    if (g_ipc.ctrl_fd >= 0) { close(g_ipc.ctrl_fd); g_ipc.ctrl_fd = -1; }
 }
 
 } // namespace bpds

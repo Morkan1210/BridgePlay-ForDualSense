@@ -11,9 +11,28 @@
   <key>ProcessType</key>
   <string>Interactive</string>
   <key>RunAtLoad</key>
-  <true/>
+  <false/>
   <key>KeepAlive</key>
-  <true/>
+  <false/>
+  <key>Sockets</key>
+  <dict>
+    <key>BpdsUdp</key>
+    <dict>
+      <key>SockType</key>
+      <string>dgram</string>
+      <key>SockNodeName</key>
+      <string>127.0.0.1</string>
+      <key>SockServiceName</key>
+      <string>19560</string>
+    </dict>
+    <key>BpdsCtrl</key>
+    <dict>
+      <key>SockType</key>
+      <string>stream</string>
+      <key>SockPathName</key>
+      <string>/tmp/bridgeplay-dualsense.sock</string>
+    </dict>
+  </dict>
   <key>StandardErrorPath</key>
   <string>/tmp/bpds-daemon-stderr.log</string>
 </dict>

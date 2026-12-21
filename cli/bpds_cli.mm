@@ -265,19 +265,34 @@ int cmd_install_daemon(const std::string& root) {
             << "  <key>ProgramArguments</key>\n"
             << "  <array><string>" << root << "/build/macos/bpds-daemon</string></array>\n"
             << "  <key>ProcessType</key><string>Interactive</string>\n"
-            << "  <key>RunAtLoad</key><true/>\n"
-            << "  <key>KeepAlive</key><true/>\n"
+            << "  <key>RunAtLoad</key><false/>\n"
+            << "  <key>KeepAlive</key><false/>\n"
+            << "  <key>Sockets</key>\n"
+            << "  <dict>\n"
+            << "    <key>BpdsUdp</key>\n"
+            << "    <dict>\n"
+            << "      <key>SockType</key><string>dgram</string>\n"
+            << "      <key>SockNodeName</key><string>127.0.0.1</string>\n"
+            << "      <key>SockServiceName</key><string>" << BPDS_IPC_UDP_PORT << "</string>\n"
+            << "    </dict>\n"
+            << "    <key>BpdsCtrl</key>\n"
+            << "    <dict>\n"
+            << "      <key>SockType</key><string>stream</string>\n"
+            << "      <key>SockPathName</key><string>" << BPDS_CTRL_SOCK_PATH << "</string>\n"
+            << "    </dict>\n"
+            << "  </dict>\n"
             << "  <key>StandardErrorPath</key><string>/tmp/bpds-daemon-stderr.log</string>\n"
             << "</dict>\n</plist>\n";
         out.close();
 
         std::string uid = std::to_string(getuid());
-        std::string cmd = "launchctl bootout gui/" + uid + "/com.bridgeplay.dualsense 2>/dev/null || true; "
-                          "launchctl bootstrap gui/" + uid + " \"" + plist_dst + "\" && "
-                          "launchctl kickstart -k gui/" + uid + "/com.bridgeplay.dualsense";
+        std::string cmd = "launchctl enable gui/" + uid + "/com.bridgeplay.dualsense 2>/dev/null || true; "
+                          "launchctl bootout gui/" + uid + "/com.bridgeplay.dualsense 2>/dev/null || true; "
+                          "launchctl bootstrap gui/" + uid + " \"" + plist_dst + "\"";
         int rc = std::system(cmd.c_str());
         if (rc == 0) {
-            std::printf("Installed & started LaunchAgent com.bridgeplay.dualsense (CLI symlinked at %s)\n", cli_dst.c_str());
+            std::printf("Installed on-demand LaunchAgent com.bridgeplay.dualsense (socket-activated on UDP %u & %s; CLI symlinked at %s)\n",
+                        BPDS_IPC_UDP_PORT, BPDS_CTRL_SOCK_PATH, cli_dst.c_str());
         }
         return rc == 0 ? 0 : 1;
     }

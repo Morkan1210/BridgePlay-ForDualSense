@@ -52,6 +52,9 @@ struct DaemonContext {
     Config cfg{};
 
     std::atomic<bool> running{true};
+    std::atomic<bool> launchd_socket_activated{false};
+    std::atomic<uint64_t> last_ipc_activity_ms{0};
+    std::atomic<uint64_t> last_goodbye_ms{0};
 
     // Active controller state
     std::atomic<uint8_t> active_transport{BPDS_TRANSPORT_NONE};
